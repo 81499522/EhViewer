@@ -72,6 +72,23 @@ fun rootChildren(root: Path, fs: LabelFolderFs): List<RootChild> = fs.list(root)
     )
 }
 
+/**
+ * Whether a label folder named [folder] cannot be placed directly under [root].
+ *
+ * This stats that one path. It does not list [root]. [rootChildren] is the full
+ * inventory used by restore.
+ */
+fun folderBlocksLabel(root: Path, folder: String, fs: LabelFolderFs): Boolean {
+    val path = root / folder
+    if (!fs.exists(path)) return false
+    if (!fs.isDirectory(path)) return true
+    val children = fs.list(path)
+    val names = children.map { it.name }
+    if (namesLookLikeGallery(names)) return true
+    if (names.isEmpty() || names.all { it == DOWNLOAD_NOMEDIA }) return false
+    return children.none { child -> fs.isDirectory(child) && fs.isGallery(child) }
+}
+
 fun applyNoMedia(dir: Path, allowMediaScan: Boolean, fs: LabelFolderFs) {
     val marker = dir / DOWNLOAD_NOMEDIA
     if (allowMediaScan) {

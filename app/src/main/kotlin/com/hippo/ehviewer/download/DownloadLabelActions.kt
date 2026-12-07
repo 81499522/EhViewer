@@ -10,6 +10,7 @@ import com.ehviewer.core.files.write
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.preferences.edit
 import com.ehviewer.core.util.logcat
+import com.ehviewer.core.util.withIOContext
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.spider.SpiderQueen
 import java.io.IOException
@@ -32,21 +33,28 @@ object DownloadLabelActions {
 
     fun reservedLabelNames(): Set<String> = setOf(appCtx.getString(R.string.default_download_label_name))
 
-    fun validate(name: String, renamingFrom: String? = null): LabelNameError? {
+    /**
+     * The new-label and rename dialogs call this on the composition dispatcher.
+     * Filesystem work is moved to the IO dispatcher, and it never lists the download root.
+     * Label rows are copied first so snapshot state stays on the caller thread.
+     */
+    suspend fun validate(name: String, renamingFrom: String? = null): LabelNameError? {
         val labels = DownloadManager.labelList.map { it.label }
-        val blocked = runCatching {
-            blockedFolderNames(rootChildren(downloadLocation, fs), labels.mapNotNull(::folderNameOrNull).toSet())
-        }.getOrDefault(emptySet())
-        return validateLabelName(
-            name = name,
-            existingLabels = labels,
-            reservedNames = reservedLabelNames(),
-            blockedRootNames = blocked,
-            renamingFrom = renamingFrom,
-        )
+        val reserved = reservedLabelNames()
+        return withIOContext {
+            validateLabelChange(
+                name = name,
+                existingLabels = labels,
+                reservedNames = reserved,
+                foldersEnabled = Settings.downloadLabelFolders.value,
+                root = { downloadLocation },
+                fs = fs,
+                renamingFrom = renamingFrom,
+            )
+        }
     }
 
-    fun requireValid(name: String, renamingFrom: String? = null) {
+    suspend fun requireValid(name: String, renamingFrom: String? = null) {
         validate(name, renamingFrom)?.let { throw DownloadLabelFolderException(it) }
     }
 
