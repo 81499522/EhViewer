@@ -25,6 +25,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,7 +40,6 @@ import com.ehviewer.core.database.model.DownloadInfo
 import com.ehviewer.core.files.delete
 import com.ehviewer.core.files.find
 import com.ehviewer.core.files.isDirectory
-import com.ehviewer.core.files.list
 import com.ehviewer.core.files.metadataOrNull
 import com.ehviewer.core.files.mkdirs
 import com.ehviewer.core.files.toOkioPath
@@ -58,9 +58,13 @@ import com.hippo.ehviewer.client.EhEngine.fillGalleryListByApi
 import com.hippo.ehviewer.client.EhUrl
 import com.hippo.ehviewer.client.parser.GalleryDetailUrlParser
 import com.hippo.ehviewer.client.parser.ParserUtils
+import com.hippo.ehviewer.download.DownloadLabelActions
 import com.hippo.ehviewer.download.DownloadManager
+import com.hippo.ehviewer.download.LabelSyncStatus
+import com.hippo.ehviewer.download.RestoreWork
 import com.hippo.ehviewer.download.downloadDir
 import com.hippo.ehviewer.download.downloadLocation
+import com.hippo.ehviewer.download.libraryRelativeName
 import com.hippo.ehviewer.download.setDownloadLocation
 import com.hippo.ehviewer.spider.COMIC_INFO_FILE
 import com.hippo.ehviewer.spider.MIN_SPEED_LEVEL
@@ -75,6 +79,7 @@ import com.hippo.ehviewer.ui.main.NavigationIcon
 import com.hippo.ehviewer.ui.tools.awaitConfirmationOrCancel
 import com.hippo.ehviewer.ui.tools.dialog
 import com.hippo.ehviewer.util.AppConfig
+import com.hippo.ehviewer.util.ProgressDialog
 import com.hippo.ehviewer.util.displayPath
 import com.hippo.ehviewer.util.displayString
 import com.hippo.ehviewer.util.requestPermission
@@ -206,6 +211,7 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
                 summary = if (mediaScan.value) stringResource(id = R.string.settings_download_media_scan_summary_on) else stringResource(id = R.string.settings_download_media_scan_summary_off),
                 state = mediaScan,
             )
+            LabelFolderSwitch(launchSnackbar = ::launchSnackbar) { block -> launchIO { block() } }
             val multiThreadDownload = Settings.multiThreadDownload.asMutableState()
             SimpleMenuPreferenceInt(
                 title = stringResource(id = R.string.settings_download_concurrency),
@@ -279,13 +285,15 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
                 }
             }
             val restoreFailed = stringResource(id = R.string.settings_download_restore_failed)
+            val defaultLabelName = stringResource(R.string.default_download_label_name)
             WorkPreference(
                 title = stringResource(id = R.string.settings_download_restore_download_items),
                 summary = stringResource(id = R.string.settings_download_restore_download_items_summary),
             ) {
                 var restoreDirCount = 0
-                suspend fun getRestoreItem(file: Path): RestoreItem? {
-                    if (!file.isDirectory) return null
+                suspend fun getRestoreItem(item: RestoreWork): RestoreItem? {
+                    if (item.failed || !item.directory.isDirectory) return null
+                    val file = item.directory
                     return runSuspendCatching {
                         val (gid, token) = file.find(SPIDER_INFO_FILENAME)?.let {
                             readCompatFromPath(it)?.run {
@@ -304,15 +312,36 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
                                 EhDB.putDownloadDirname(gid, dirname)
                                 restoreDirCount++
                             }
+                            val info = DownloadManager.getDownloadInfo(gid)
+                            if (info != null && item.fromLabelFolder && info.label != item.label) {
+                                runSuspendCatching { DownloadManager.changeLabel(listOf(info), item.label) }
+                                    .onSuccess { restoreDirCount++ }
+                                    .onFailure { logcat(it) }
+                            }
                             return null
                         }
-                        RestoreItem(dirname, gid, token)
+                        RestoreItem(dirname, gid, token, item.label)
                     }.onFailure {
                         logcat(it)
                     }.getOrNull()
                 }
                 runSuspendCatching {
-                    val result = downloadLocation.list().parMapNotNull { getRestoreItem(it) }.also {
+                    val root = downloadLocation
+                    val prepared = DownloadLabelActions.prepareRestore(
+                        root = root,
+                        foldersEnabled = Settings.downloadLabelFolders.value,
+                        reservedNames = setOf(defaultLabelName),
+                    )
+                    val failedLabels = mutableSetOf<String>()
+                    prepared.filter { it.recreateLabel }.mapNotNull { it.label }.distinct().forEach { label ->
+                        runSuspendCatching { DownloadManager.addLabel(label) }.onFailure {
+                            logcat(it)
+                            failedLabels += label
+                        }
+                    }
+                    val restorable = prepared.filter { !it.failed && it.label !in failedLabels }
+                    val moveFailures = prepared.size - restorable.size
+                    val result = restorable.parMapNotNull { getRestoreItem(it) }.also {
                         fillGalleryListByApi(it, EhUrl.referer)
                     }
                     if (result.isEmpty()) {
@@ -321,12 +350,13 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
                         val count = result.parMap {
                             if (it.pages != 0) {
                                 EhDB.putDownloadDirname(it.gid, it.dirname)
-                                DownloadManager.restoreDownload(it.galleryInfo, it.dirname)
+                                DownloadManager.restoreDownload(it.galleryInfo, it.dirname, it.label)
                                 SpiderDen(it.galleryInfo, it.dirname).writeComicInfo(false)
                             }
                         }.size
                         launchSnackbar(RESTORE_COUNT_MSG(count + restoreDirCount))
                     }
+                    if (moveFailures > 0) launchSnackbar(appCtx.getString(R.string.settings_download_restore_move_failed, moveFailures))
                 }.onFailure {
                     logcat(it)
                     launchSnackbar(restoreFailed)
@@ -336,13 +366,8 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
                 title = stringResource(id = R.string.settings_download_clean_redundancy),
                 summary = stringResource(id = R.string.settings_download_clean_redundancy_summary),
             ) {
-                fun isRedundant(file: Path): Boolean {
-                    if (!file.isDirectory) return false
-                    val name = file.name
-                    val gid = name.substringBefore('-').toLongOrNull() ?: return false
-                    return name != DownloadManager.getDownloadInfo(gid)?.dirname
-                }
-                val list = downloadLocation.list().filter(::isRedundant)
+                val root = downloadLocation
+                val list = DownloadLabelActions.redundant(root)
                 if (list.isNotEmpty()) {
                     awaitConfirmationOrCancel(
                         confirmText = R.string.delete,
@@ -350,7 +375,7 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
                     ) {
                         LazyColumn {
                             items(list) {
-                                Text(it.name, modifier = Modifier.padding(vertical = 8.dp))
+                                Text(libraryRelativeName(it, root), modifier = Modifier.padding(vertical = 8.dp))
                             }
                         }
                     }
@@ -366,8 +391,72 @@ private class RestoreItem(
     val dirname: String,
     gid: Long,
     token: String,
+    val label: String?,
     val galleryInfo: BaseGalleryInfo = BaseGalleryInfo(gid, token),
 ) : GalleryInfo by galleryInfo
+
+@Composable
+private fun LabelFolderSwitch(launchSnackbar: (String) -> Unit, launchWork: (suspend () -> Unit) -> Unit) {
+    val displayed = remember { mutableStateOf(Settings.downloadLabelFolders.value) }
+    var busy by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf<String?>(null) }
+    val toggle = remember { mutableStateOf<(Boolean) -> Unit>({ }) }
+    toggle.value = toggle@{ target ->
+        if (busy || target == displayed.value) return@toggle
+        busy = true
+        progress = null
+        launchWork {
+            val outcome = runSuspendCatching {
+                DownloadManager.setLabelFoldersEnabled(target) { done, total ->
+                    progress = if (total > 0) appCtx.getString(R.string.settings_download_label_folders_progress, done, total) else null
+                }
+            }
+            outcome.onSuccess { status -> launchSnackbar(labelFolderMessage(target, status)) }
+                .onFailure {
+                    logcat("DownloadScreen", it)
+                    launchSnackbar(appCtx.getString(R.string.settings_download_label_folders_rollback_failed))
+                }
+            if (outcome.getOrNull() is LabelSyncStatus.Applied) displayed.value = target
+            progress = null
+            busy = false
+        }
+    }
+    if (busy) ProgressDialog(progress)
+    val state = remember {
+        object : MutableState<Boolean> {
+            override var value: Boolean
+                get() = displayed.value
+                set(value) = toggle.value(value)
+            override fun component1() = value
+            override fun component2(): (Boolean) -> Unit = { value = it }
+        }
+    }
+    SwitchPreference(
+        title = stringResource(R.string.settings_download_label_folders),
+        summary = stringResource(R.string.settings_download_label_folders_summary),
+        state = state,
+        enabled = !busy,
+    )
+}
+
+private fun labelFolderMessage(enabled: Boolean, status: LabelSyncStatus): String = when (status) {
+    is LabelSyncStatus.Applied -> appCtx.getString(
+        if (enabled) R.string.settings_download_label_folders_enabled else R.string.settings_download_label_folders_disabled,
+        status.moved,
+    )
+    is LabelSyncStatus.Conflict -> if (status.conflict.clashesWithGallery) {
+        appCtx.getString(R.string.settings_download_label_folders_conflict_gallery, status.conflict.labels.firstOrNull().orEmpty())
+    } else {
+        appCtx.getString(
+            R.string.settings_download_label_folders_conflict_name,
+            status.conflict.labels.joinToString(),
+            status.conflict.folder,
+        )
+    }
+    is LabelSyncStatus.Failed -> appCtx.getString(
+        if (status.rollbackFailed) R.string.settings_download_label_folders_rollback_failed else R.string.settings_download_label_folders_failed,
+    )
+}
 private val RESTORE_NOT_FOUND = appCtx.getString(R.string.settings_download_restore_not_found)
 private val RESTORE_COUNT_MSG = { cnt: Int -> if (cnt == 0) RESTORE_NOT_FOUND else appCtx.getString(R.string.settings_download_restore_successfully, cnt) }
 private val NO_REDUNDANCY = appCtx.getString(R.string.settings_download_clean_redundancy_no_redundancy)

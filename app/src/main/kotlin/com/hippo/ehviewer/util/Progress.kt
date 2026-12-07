@@ -23,7 +23,7 @@ import kotlin.coroutines.intrinsics.startCoroutineUninterceptedOrReturn
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 
 @Composable
-fun ProgressDialog() {
+fun ProgressDialog(message: String? = null) {
     BasicAlertDialog(
         onDismissRequest = { },
         properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
@@ -40,7 +40,7 @@ fun ProgressDialog() {
             ) {
                 CircularWavyProgressIndicator()
                 Spacer(modifier = Modifier.size(18.dp))
-                Text(text = stringResource(id = R.string.please_wait))
+                Text(text = message ?: stringResource(id = R.string.please_wait))
             }
         }
     }

@@ -96,6 +96,7 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import arrow.core.partially1
+import arrow.core.raise.Raise
 import com.ehviewer.core.database.model.DownloadInfo
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.model.TagNamespace
@@ -125,10 +126,12 @@ import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.asMutableState
 import com.hippo.ehviewer.client.EhTagDatabase
 import com.hippo.ehviewer.collectAsState
+import com.hippo.ehviewer.download.DownloadLabelActions
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.DownloadMove
 import com.hippo.ehviewer.download.DownloadService
 import com.hippo.ehviewer.download.DownloadsFilterMode
+import com.hippo.ehviewer.download.LabelNameError
 import com.hippo.ehviewer.download.SortMode
 import com.hippo.ehviewer.ui.DrawerHandle
 import com.hippo.ehviewer.ui.Screen
@@ -257,6 +260,22 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
     val labelEmpty = stringResource(R.string.label_text_is_empty)
     val defaultInvalid = stringResource(R.string.label_text_is_invalid)
     val labelExists = stringResource(R.string.label_text_exist)
+    val folderConflict = stringResource(R.string.label_folder_conflict)
+    val galleryConflict = stringResource(R.string.label_folder_gallery_conflict)
+    val folderInvalid = stringResource(R.string.label_folder_invalid)
+    val labelMoveFailed = stringResource(R.string.label_folder_move_failed)
+    suspend fun Raise<String>.validateLabelText(text: String, renamingFrom: String? = null) {
+        val error = runSuspendCatching { DownloadLabelActions.validate(text, renamingFrom) }.getOrElse { raise(labelMoveFailed) }
+        when (error) {
+            null -> Unit
+            LabelNameError.Blank -> raise(labelEmpty)
+            LabelNameError.Reserved -> raise(defaultInvalid)
+            LabelNameError.Exists -> raise(labelExists)
+            is LabelNameError.SanitizedCollision -> raise(folderConflict)
+            is LabelNameError.GalleryCollision -> raise(galleryConflict)
+            LabelNameError.Invalid -> raise(folderInvalid)
+        }
+    }
     val downloadsCountGroupByArtist by rememberInVM { EhDB.downloadsCountByArtist }.collectAsState(emptyMap())
     val downloadsCountGroupByLabel by rememberInVM { EhDB.downloadsCountByLabel }.collectAsState(emptyMap())
     val downloadsCount = when (filterMode) {
@@ -299,13 +318,9 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                         onClick = {
                             launch {
                                 val text = awaitInputText(title = newLabel, hint = labelsStr) { text ->
-                                    when {
-                                        text.isBlank() -> raise(labelEmpty)
-                                        text == defaultName -> raise(defaultInvalid)
-                                        DownloadManager.containLabel(text) -> raise(labelExists)
-                                    }
+                                    validateLabelText(text)
                                 }
-                                DownloadManager.addLabel(text)
+                                runSuspendCatching { DownloadManager.addLabel(text) }.onFailure { snackbar(labelMoveFailed) }
                             }
                         },
                         shapes = IconButtonDefaults.shapes(),
@@ -432,10 +447,14 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                                     Text(text = stringResource(R.string.delete_label, item))
                                 }
                             }.onSuccess {
-                                DownloadManager.deleteLabel(item)
-                                when (filterState.label) {
-                                    item -> switchLabel("")
-                                    null -> invalidateKey = !invalidateKey
+                                runSuspendCatching { DownloadManager.deleteLabel(item) }.onSuccess {
+                                    when (filterState.label) {
+                                        item -> switchLabel("")
+                                        null -> invalidateKey = !invalidateKey
+                                    }
+                                }.onFailure {
+                                    snackbar(labelMoveFailed)
+                                    dismissState.reset()
                                 }
                             }.onFailure {
                                 dismissState.reset()
@@ -466,16 +485,11 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
                                         onClick = {
                                             launch {
                                                 val new = awaitInputText(initial = item, title = renameLabel, hint = labelsStr) { text ->
-                                                    when {
-                                                        text.isBlank() -> raise(labelEmpty)
-                                                        text == defaultName -> raise(defaultInvalid)
-                                                        DownloadManager.containLabel(text) -> raise(labelExists)
-                                                    }
+                                                    validateLabelText(text, renamingFrom = item)
                                                 }
-                                                DownloadManager.renameLabel(item, new)
-                                                if (filterState.label == item) {
-                                                    switchLabel(new)
-                                                }
+                                                runSuspendCatching { DownloadManager.renameLabel(item, new) }.onSuccess {
+                                                    if (filterState.label == item) switchLabel(new)
+                                                }.onFailure { snackbar(labelMoveFailed) }
                                             }
                                         },
                                         shapes = IconButtonDefaults.shapes(),
@@ -873,9 +887,9 @@ fun AnimatedVisibilityScope.DownloadsScreen(navigator: DestinationsNavigator) = 
             }
             onClick(Icons.AutoMirrored.Default.DriveFileMove) {
                 val infoList = checkedInfoMap.takeAndClear()
-                val toLabel = showMoveDownloadLabelList(infoList)
+                val toLabel = showMoveDownloadLabelList(infoList) ?: return@onClick
                 with(filterState) {
-                    if (label != "" && label != toLabel) {
+                    if (label != "" && label != toLabel.label) {
                         list.removeAll(infoList)
                     }
                 }

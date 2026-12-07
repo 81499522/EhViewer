@@ -37,9 +37,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.ehviewer.core.database.model.DownloadInfo
 import com.ehviewer.core.files.delete
-import com.ehviewer.core.files.exists
-import com.ehviewer.core.files.isDirectory
-import com.ehviewer.core.files.write
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.model.BaseGalleryInfo
 import com.ehviewer.core.model.GalleryInfo
@@ -56,6 +53,7 @@ import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.client.exception.EhException
+import com.hippo.ehviewer.download.DownloadLabelActions
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.DownloadService
 import com.hippo.ehviewer.download.downloadDir
@@ -77,8 +75,6 @@ import com.hippo.ehviewer.util.requestPermission
 import com.hippo.ehviewer.util.restartApplication
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import kotlin.time.Clock
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.datetime.DateTimeUnit
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
@@ -90,26 +86,8 @@ import moe.tarsin.tip
 import okio.Path
 import splitties.init.appCtx
 
-private fun removeNoMediaFile(downloadDir: Path) {
-    (downloadDir / ".nomedia").delete()
-}
-
-private fun ensureNoMediaFile(downloadDir: Path) {
-    (downloadDir / ".nomedia").apply { if (!exists()) write {} }
-}
-
-private val lck = Mutex()
-
 suspend fun keepNoMediaFileStatus(downloadDir: Path = downloadLocation, mediaScan: Boolean = Settings.mediaScan.value) {
-    if (downloadDir.isDirectory) {
-        lck.withLock {
-            if (mediaScan) {
-                removeNoMediaFile(downloadDir)
-            } else {
-                ensureNoMediaFile(downloadDir)
-            }
-        }
-    }
+    DownloadLabelActions.syncDownloadNoMedia(downloadDir, mediaScan)
 }
 
 fun getFavoriteIcon(favorited: Boolean) = if (favorited) Icons.Default.Favorite else Icons.Default.FavoriteBorder
@@ -382,7 +360,7 @@ suspend fun confirmRemoveDownloadRange(list: Collection<DownloadInfo>) {
     }
 }
 
-context(_: DialogState)
+context(_: DialogState, _: MainActivity)
 suspend fun showMoveDownloadLabel(info: GalleryInfo) {
     val defaultLabel = appCtx.getString(R.string.default_download_label_name)
     val labels = buildList {
@@ -394,11 +372,14 @@ suspend fun showMoveDownloadLabel(info: GalleryInfo) {
     val selected = awaitSelectItem(labels, R.string.download_move_dialog_title)
     val downloadInfo = DownloadManager.getDownloadInfo(info.gid) ?: return
     val label = if (selected == 0) null else labels[selected]
-    DownloadManager.changeLabel(listOf(downloadInfo), label)
+    runSuspendCatching { DownloadManager.changeLabel(listOf(downloadInfo), label) }
+        .onFailure { tip(R.string.label_folder_move_failed) }
 }
 
-context(_: DialogState)
-suspend fun showMoveDownloadLabelList(list: Collection<DownloadInfo>): String? {
+class DownloadLabelMove(val label: String?)
+
+context(_: DialogState, _: MainActivity)
+suspend fun showMoveDownloadLabelList(list: Collection<DownloadInfo>): DownloadLabelMove? {
     val defaultLabel = appCtx.getString(R.string.default_download_label_name)
     val labels = buildList {
         add(defaultLabel)
@@ -408,8 +389,10 @@ suspend fun showMoveDownloadLabelList(list: Collection<DownloadInfo>): String? {
     }
     val selected = awaitSelectItem(labels, R.string.download_move_dialog_title)
     val label = if (selected == 0) null else labels[selected]
-    DownloadManager.changeLabel(list, label)
-    return label
+    runSuspendCatching { DownloadManager.changeLabel(list, label) }
+        .onFailure { tip(R.string.label_folder_move_failed) }
+        .onFailure { return null }
+    return DownloadLabelMove(label)
 }
 
 context(_: DialogState)
