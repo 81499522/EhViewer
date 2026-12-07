@@ -20,6 +20,10 @@ actual inline fun <T> Path.read(f: Source.() -> T) = PlatformSystemFileSystem.ra
 
 actual inline fun <T> Path.write(f: Sink.() -> T) = PlatformSystemFileSystem.rawSink(this).buffered().use(f)
 
+fun Path.moveInto(target: Path) {
+    if (this != target) PlatformSystemFileSystem.move(this, target)
+}
+
 fun Path.toUri(): Uri {
     val str = toString()
     if (str.startsWith('/')) {

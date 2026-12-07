@@ -58,6 +58,7 @@ import com.hippo.ehviewer.spider.toSimpleTags
 import com.hippo.ehviewer.util.AppConfig
 import com.hippo.ehviewer.util.insertWith
 import com.hippo.ehviewer.util.runAssertingNotMainThread
+import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -382,21 +383,50 @@ object DownloadManager : CoroutineScope {
         downloadLabelList.forEachIndexed { index, label ->
             if (!containLabel(label.label)) {
                 label.position = index + offset
+                if (Settings.downloadLabelFolders.value) {
+                    runCatching { DownloadLabelActions.createFolder(label.label) }.onFailure { logcat(TAG, it) }
+                }
                 labelList.add(persistence.execute { EhDB.addDownloadLabel(label) })
             }
         }
     }
 
-    suspend fun restoreDownload(galleryInfo: BaseGalleryInfo, dirname: String) = command {
+    suspend fun setLabelFoldersEnabled(enabled: Boolean, onProgress: (Int, Int) -> Unit): LabelSyncStatus {
+        var status: LabelSyncStatus = LabelSyncStatus.Failed(moved = 0, rollbackFailed = false)
+        command {
+            status = DownloadLabelActions.migrate(enabled, onProgress)
+        }
+        return status
+    }
+
+    suspend fun restoreDownload(galleryInfo: BaseGalleryInfo, dirname: String, label: String? = null) = command {
         if (containDownloadInfo(galleryInfo.gid)) return@command
+        if (label != null && !containLabel(label)) return@command
         val info = DownloadInfo(galleryInfo.asEntity(), dirname)
         info.state = DownloadInfo.STATE_NONE
         info.archiving = false
-
+        info.label = label
         insertDownload(info)
-
-        // Notify
         mutableNotifyFlow.emit(info)
+    }
+
+    private fun placementsFor(label: String) = allInfoList.mapNotNull { info ->
+        if (info.label != label) return@mapNotNull null
+        info.dirname?.let { GalleryPlacement(info.gid, it, info.label) }
+    }
+
+    private suspend fun moveGalleries(
+        list: Collection<DownloadInfo>,
+        placement: (DownloadInfo) -> Pair<GalleryPlacement, String?>,
+    ) {
+        val moves = list.mapNotNull { info ->
+            if (info.dirname.isNullOrEmpty()) return@mapNotNull null
+            placement(info)
+        }
+        if (moves.isEmpty()) return
+        val target = moves.first().second
+        if (moves.any { it.second != target }) throw IOException("Mixed download label targets")
+        DownloadLabelActions.assign(moves.map { it.first }, target)
     }
 
     suspend fun stopDownload(gid: Long) = command {
@@ -601,6 +631,7 @@ object DownloadManager : CoroutineScope {
             logcat(TAG, LogPriority.ERROR) { "Not exits label: $label" }
             return@command
         }
+        moveGalleries(list) { info -> GalleryPlacement(info.gid, info.dirname!!, info.label) to label }
         sortMutex.withLock {
             list.forEach { it.label = label }
             if (activeSortMode.field == SortMode.Field.CUSTOM && activeSortMode.groupByDownloadLabel) sortDownloadRows()
@@ -612,6 +643,8 @@ object DownloadManager : CoroutineScope {
         if (label == null || containLabel(label)) {
             return@command
         }
+        DownloadLabelActions.requireValid(label)
+        if (Settings.downloadLabelFolders.value) DownloadLabelActions.createFolder(label)
         val row = DownloadLabel(label, labelList.size)
         labelList.add(persistence.execute { EhDB.addDownloadLabel(row) })
     }
@@ -620,6 +653,9 @@ object DownloadManager : CoroutineScope {
         if (from == to || containLabel(to)) return@command
         val index = labelList.indexOfFirst { it.label == from }
         if (index != -1) {
+            DownloadLabelActions.requireValid(to, renamingFrom = from)
+            val galleries = placementsFor(from)
+            DownloadLabelActions.rename(from, to, galleries)
             val new = labelList[index].copy(label = to)
             persistence.execute { EhDB.updateDownloadLabel(new) }
             labelList[index] = new
@@ -635,9 +671,10 @@ object DownloadManager : CoroutineScope {
     }
 
     suspend fun deleteLabel(label: String) = command {
+        val index = labelList.indexOfFirst { it.label == label }
+        if (index < 0) return@command
+        DownloadLabelActions.dissolve(label, placementsFor(label))
         with(labelList) {
-            val index = indexOfFirst { it.label == label }
-            if (index < 0) return@command
             val item = get(index)
             persistence.execute { EhDB.removeDownloadLabel(item) }
             subList(index + 1, size).forEach {
@@ -952,7 +989,9 @@ suspend fun setDownloadLocation(path: Path?) {
     }
 }
 
-val DownloadInfo.downloadDir get() = dirname?.let { downloadLocation / it }
+val DownloadInfo.downloadDir get() = dirname?.let {
+    resolveGalleryDownloadDir(downloadLocation, it, label, Settings.downloadLabelFolders.value)
+}
 val DownloadInfo.archiveFile get() = downloadDir?.run {
     find("$gid.cbz")?.takeIf { find("$gid.cbz.pending") == null } ?: find("$gid.zip")
 }

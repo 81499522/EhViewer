@@ -43,6 +43,7 @@ import com.hippo.ehviewer.coil.read
 import com.hippo.ehviewer.coil.suspendEdit
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.downloadLocation
+import com.hippo.ehviewer.download.resolveGalleryDownloadDir
 import com.hippo.ehviewer.download.tempDownloadDir
 import com.hippo.ehviewer.image.PathSource
 import com.hippo.ehviewer.jni.appendZipEntry
@@ -91,8 +92,19 @@ class SpiderDen(val info: GalleryInfo) {
         get() = tempDownloadDir.takeIf { saveAsCbz } ?: downloadDir
 
     constructor(info: GalleryInfo, dirname: String) : this(info) {
-        downloadDir = downloadLocation / dirname
+        downloadDir = resolveGalleryDownloadDir(
+            downloadLocation,
+            dirname,
+            DownloadManager.getDownloadInfo(info.gid)?.label,
+            Settings.downloadLabelFolders.value,
+        )
         tempDownloadDir = info.tempDownloadDir?.takeIf { it.isDirectory }
+        refreshFileIndex()
+    }
+
+    fun retargetDownloadDir(dir: Path) {
+        if (mode == SpiderQueen.MODE_DOWNLOAD || dir.isDirectory) dir.mkdirs()
+        downloadDir = dir
         refreshFileIndex()
     }
 
@@ -103,10 +115,12 @@ class SpiderDen(val info: GalleryInfo) {
 
     suspend fun setMode(value: Int) {
         if (value == SpiderQueen.MODE_DOWNLOAD) {
-            val refresh = downloadDir == null || (saveAsCbz && tempDownloadDir == null)
+            val missingDir = downloadDir?.isDirectory != true
+            val refresh = downloadDir == null || missingDir || (saveAsCbz && tempDownloadDir == null)
             if (downloadDir == null) {
-                downloadDir = getGalleryDownloadDir(info).apply { mkdirs() }
+                downloadDir = getGalleryDownloadDir(info)
             }
+            downloadDir?.mkdirs()
             if (saveAsCbz && tempDownloadDir == null) {
                 tempDownloadDir = info.tempDownloadDir?.apply { mkdirs() }
             }
@@ -484,5 +498,10 @@ suspend fun GalleryInfo.downloadDirname(): String {
 
 suspend fun getGalleryDownloadDir(info: GalleryInfo): Path {
     val dirname = info.downloadDirname()
-    return downloadLocation / dirname
+    return resolveGalleryDownloadDir(
+        downloadLocation,
+        dirname,
+        DownloadManager.getDownloadInfo(info.gid)?.label,
+        Settings.downloadLabelFolders.value,
+    )
 }

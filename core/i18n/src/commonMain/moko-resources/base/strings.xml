@@ -269,6 +269,10 @@
     <string name="label_text_is_empty">Label text is empty</string>
     <string name="label_text_is_invalid">\"Default\" is an invalid label</string>
     <string name="label_text_exist">Label exists</string>
+    <string name="label_folder_conflict">This label folder name conflicts with another label</string>
+    <string name="label_folder_gallery_conflict">This label folder name conflicts with an existing download folder</string>
+    <string name="label_folder_invalid">This label cannot be used as a folder name</string>
+    <string name="label_folder_move_failed">Could not move the download folder</string>
     <string name="rename_label_title">Rename label</string>
     <string name="delete_label">Delete label \"%s\"?</string>
     <!-- History -->
@@ -343,6 +347,15 @@
     <string name="settings_download_media_scan">Allow media scan</string>
     <string name="settings_download_media_scan_summary_on">Please hide your gallery apps away from other people</string>
     <string name="settings_download_media_scan_summary_off">Most gallery apps will ignore pictures in the download path</string>
+    <string name="settings_download_label_folders">Folder per download label</string>
+    <string name="settings_download_label_folders_summary">Custom labels get their own folders under the download location, and downloads with that label are placed there. Default and unlabeled downloads stay in the root. Turning this on or off moves files that are already downloaded.</string>
+    <string name="settings_download_label_folders_progress">Moving download folders (%1$d/%2$d)</string>
+    <string name="settings_download_label_folders_enabled">Label folders are on. Moved %1$d downloads.</string>
+    <string name="settings_download_label_folders_disabled">Label folders are off. Moved %1$d downloads back to the download root.</string>
+    <string name="settings_download_label_folders_conflict_gallery">Cannot organize downloads. The folder for label \"%1$s\" collides with an existing download folder. Rename that label and try again.</string>
+    <string name="settings_download_label_folders_conflict_name">Cannot organize downloads. Labels %1$s would share the folder \"%2$s\". Rename one and try again.</string>
+    <string name="settings_download_label_folders_failed">Could not move the download folders. Files were put back and the setting was left unchanged.</string>
+    <string name="settings_download_label_folders_rollback_failed">Could not move the download folders, and some files could not be moved back. The setting was left unchanged. Try again.</string>
     <string name="settings_download_concurrency">Concurrency download</string>
     <string name="settings_download_concurrency_summary">Up to %s images</string>
     <string name="settings_download_download_delay">Download delay</string>
@@ -360,12 +373,13 @@
     <string name="settings_download_reload_metadata_successfully">Reload %d items successfully</string>
     <string name="settings_download_reload_metadata_failed">Reload metadata failed: %s</string>
     <string name="settings_download_restore_download_items">Restore download items</string>
-    <string name="settings_download_restore_download_items_summary">Restore all download items in download location</string>
+    <string name="settings_download_restore_download_items_summary">Restore download items in the download location, including items inside label folders</string>
     <string name="settings_download_restore_not_found">Not found download items to restore</string>
     <string name="settings_download_restore_failed">Restore failed</string>
     <string name="settings_download_restore_successfully">Restore %d items successfully</string>
+    <string name="settings_download_restore_move_failed">Restored downloads, but %1$d item(s) could not be moved to the right folder</string>
     <string name="settings_download_clean_redundancy">Clear download redundancy</string>
-    <string name="settings_download_clean_redundancy_summary">Remove gallery images which are not in download list but in download location</string>
+    <string name="settings_download_clean_redundancy_summary">Remove gallery images which are not in the download list, including items inside label folders</string>
     <string name="settings_download_clean_redundancy_no_redundancy">No redundancy</string>
     <string name="settings_download_clean_redundancy_done">Redundancy cleaning completed, clean-up %d items totally</string>
     <string name="settings_advanced">Advanced</string>

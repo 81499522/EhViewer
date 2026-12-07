@@ -441,6 +441,21 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo, private val 
         }
     }
 
+    private suspend fun <T> pauseDownloads(block: suspend (SpiderDen) -> T): T = updateLock.withLock {
+        val wasDownloading = workerGeneration != null && mDownloadReference > 0
+        drainDownload()
+        try {
+            block(spiderDen)
+        } finally {
+            if (wasDownloading && mDownloadReference > 0 && isReady) {
+                workerGeneration = downloadGeneration
+                mWorkerScope.enterDownloadMode()
+            } else if (mDownloadReference > 0) {
+                workerGeneration = null
+            }
+        }
+    }
+
     @IntDef(MODE_READ, MODE_DOWNLOAD)
     @Retention
     annotation class Mode
@@ -472,6 +487,11 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo, private val 
 
         internal suspend fun awaitDownloadCleanup(gid: Long) {
             synchronized(this) { closingQueens[gid] ?: sQueenMap[gid]?.downloadCleanup }?.join()
+        }
+
+        suspend fun <T> withLiveDownload(gid: Long, block: suspend (SpiderDen?) -> T): T {
+            val queen = synchronized(this) { sQueenMap[gid] } ?: return block(null)
+            return queen.pauseDownloads(block)
         }
 
         @Synchronized

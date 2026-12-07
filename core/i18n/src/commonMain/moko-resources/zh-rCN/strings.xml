@@ -252,6 +252,10 @@
     <string name="label_text_is_empty">标签文本为空</string>
     <string name="label_text_is_invalid">“默认”是无效标签</string>
     <string name="label_text_exist">标签已存在</string>
+    <string name="label_folder_conflict">该标签的文件夹名与其他标签冲突</string>
+    <string name="label_folder_gallery_conflict">该标签的文件夹名与已有下载目录冲突</string>
+    <string name="label_folder_invalid">该标签不能用作文件夹名</string>
+    <string name="label_folder_move_failed">移动下载文件夹失败</string>
     <string name="rename_label_title">重命名标签</string>
     <string name="delete_label">删除标签“%s”？</string>
     <!-- History -->
@@ -340,13 +344,23 @@
     <string name="settings_download_media_scan">允许媒体扫描</string>
     <string name="settings_download_media_scan_summary_on">请避免他人翻看你的图库应用</string>
     <string name="settings_download_media_scan_summary_off">大多数图库应用将不会显示下载目录中的图片</string>
+    <string name="settings_download_label_folders">按下载标签建立文件夹</string>
+    <string name="settings_download_label_folders_summary">自定义标签会在下载目录中单独成文件夹，并把该标签的下载放入其中。「默认」和无标签下载仍留在根目录。开启或关闭时会移动已经下载的文件。</string>
+    <string name="settings_download_label_folders_progress">正在移动下载文件夹（%1$d/%2$d）</string>
+    <string name="settings_download_label_folders_enabled">已开启标签文件夹，移动了 %1$d 项下载。</string>
+    <string name="settings_download_label_folders_disabled">已关闭标签文件夹，并将 %1$d 项下载移回下载根目录。</string>
+    <string name="settings_download_label_folders_conflict_gallery">无法整理下载。标签“%1$s”的文件夹名与已有下载目录冲突，请先重命名该标签后再试。</string>
+    <string name="settings_download_label_folders_conflict_name">无法整理下载。标签 %1$s 会共用文件夹“%2$s”，请先重命名其中一个后再试。</string>
+    <string name="settings_download_label_folders_failed">移动下载文件夹失败，文件已放回原处，设置未更改。</string>
+    <string name="settings_download_label_folders_rollback_failed">移动下载文件夹失败，且有文件未能移回原处。设置未更改，请重试。</string>
     <string name="settings_download_restore_download_items">恢复下载项</string>
-    <string name="settings_download_restore_download_items_summary">恢复下载目录里的所有下载项</string>
+    <string name="settings_download_restore_download_items_summary">恢复下载目录中的下载项，包括标签文件夹内的项目</string>
     <string name="settings_download_restore_not_found">未找到可恢复下载项</string>
     <string name="settings_download_restore_failed">恢复失败</string>
     <string name="settings_download_restore_successfully">成功恢复 %d 项</string>
+    <string name="settings_download_restore_move_failed">已恢复下载，但有 %1$d 项未能移到正确的文件夹</string>
     <string name="settings_download_clean_redundancy">清理下载冗余</string>
-    <string name="settings_download_clean_redundancy_summary">清理下载目录中不在下载列表里的图片文件</string>
+    <string name="settings_download_clean_redundancy_summary">清理下载目录中不在下载列表里的图片文件，包括标签文件夹内的冗余项</string>
     <string name="settings_download_clean_redundancy_no_redundancy">未发现冗余</string>
     <string name="settings_download_clean_redundancy_done">完成冗余清理，共清理 %d 项</string>
     <string name="settings_advanced">高级</string>

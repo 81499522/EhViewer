@@ -233,6 +233,64 @@ class AndroidFileSystem(context: Context) : FileSystem() {
         } ?: throw FileNotFoundException("Failed to open file: $path")
     }
 
+    /**
+     * Move [source] to [target], including across directories.
+     * [atomicMove] renames a SAF document inside its current parent and ignores [target]'s parent.
+     * Cross-directory SAF moves use [DocumentsContract.moveDocument], then copy and delete if the
+     * provider cannot move the document.
+     */
+    fun move(source: Path, target: Path) {
+        if (source == target) return
+        val parent = target.parent ?: throw IOException("Missing parent for $target")
+        createDirectories(parent)
+        if (metadataOrNull(target) != null) throw IOException("Target already exists: $target")
+        if (source.isPhysicalFile()) {
+            try {
+                physicalFileSystem.atomicMove(source, target)
+                return
+            } catch (first: IOException) {
+                if (metadataOrNull(target) != null) throw first
+                copyRecursively(source, target)
+                deleteRecursively(source)
+                return
+            }
+        }
+        val sourceParent = source.parent ?: throw IOException("Missing parent for $source")
+        if (sourceParent == parent) {
+            atomicMove(source, target)
+            return
+        }
+        val moved = runCatching {
+            DocumentsContract.moveDocument(contentResolver, source.toUri(), sourceParent.toUri(), parent.toUri())
+        }.getOrNull()
+        if (moved == null) {
+            copyRecursively(source, target)
+            deleteRecursively(source)
+            return
+        }
+        if (source.name != target.name) {
+            val renamed = runCatching { DocumentsContract.renameDocument(contentResolver, moved, target.name) }.getOrNull()
+            if (renamed == null && Build.VERSION.SDK_INT != Build.VERSION_CODES.P) {
+                throw IOException("Moved $source into $parent but could not rename it to ${target.name}")
+            }
+        }
+    }
+
+    private fun copyRecursively(source: Path, target: Path) {
+        val metadata = metadataOrNull(source) ?: throw IOException("Missing $source")
+        try {
+            if (metadata.isDirectory == true) {
+                createDirectories(target)
+                for (child in list(source)) copyRecursively(child, target / child.name)
+            } else {
+                copy(source, target)
+            }
+        } catch (failure: IOException) {
+            runCatching { deleteRecursively(target) }
+            throw failure
+        }
+    }
+
     private fun Path.inputStream() = ParcelFileDescriptor.AutoCloseInputStream(openFileDescriptor(this, "r"))
 
     private fun Path.outputStream() = ParcelFileDescriptor.AutoCloseOutputStream(openFileDescriptor(this, "wt"))
