@@ -8,6 +8,7 @@ import com.hippo.ehviewer.ktor.installSafeReadRetry
 import com.hippo.ehviewer.ui.login.SessionOperation
 import com.hippo.ehviewer.ui.login.isForumPage
 import com.hippo.ehviewer.ui.login.reconcileSession
+import com.hippo.ehviewer.ui.login.reconcileSignIn
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respondOk
@@ -63,6 +64,12 @@ class SessionAccessTest {
         assertFalse(reconcileSession(true, IdentityCookies.Missing))
         assertFalse(reconcileSession(true, IdentityCookies.Incomplete))
         assertTrue(reconcileSession(true, IdentityCookies.Present))
+        assertEquals(true to false, reconcileSignIn(false, true, IdentityCookies.Present).let { it.hasSignedIn to it.needSignIn })
+        assertEquals(true to false, reconcileSignIn(true, false, IdentityCookies.Present).let { it.hasSignedIn to it.needSignIn })
+        assertEquals(false to true, reconcileSignIn(true, false, IdentityCookies.Missing).let { it.hasSignedIn to it.needSignIn })
+        assertEquals(false to true, reconcileSignIn(true, false, IdentityCookies.Incomplete).let { it.hasSignedIn to it.needSignIn })
+        assertEquals(false to false, reconcileSignIn(false, false, IdentityCookies.Missing).let { it.hasSignedIn to it.needSignIn })
+        assertEquals(false to true, reconcileSignIn(false, true, IdentityCookies.Incomplete).let { it.hasSignedIn to it.needSignIn })
     }
 
     @Test
