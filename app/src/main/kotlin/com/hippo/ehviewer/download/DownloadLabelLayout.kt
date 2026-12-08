@@ -49,6 +49,23 @@ fun namesLookLikeGallery(names: Collection<String>): Boolean = names.any { name 
         (name.endsWith(".zip", ignoreCase = true) && name.substringBeforeLast('.').toLongOrNull() != null)
 }
 
+/**
+ * Sidecar files that identify a gallery without reading its page list.
+ * Page-only directories still need one listing; [namesLookLikeGallery] covers those.
+ */
+fun galleryMarkerCandidates(dirname: String): List<String> {
+    val gid = dirname.substringBefore('-')
+    return if (gid.toLongOrNull() != null) {
+        listOf(SPIDER_INFO, COMIC_INFO, "$gid.cbz", "$gid.zip")
+    } else {
+        listOf(SPIDER_INFO, COMIC_INFO)
+    }
+}
+
+fun LabelFolderFs.hasGalleryMarker(path: Path): Boolean = galleryMarkerCandidates(path.name).any { name ->
+    exists(path / name)
+}
+
 enum class RootKind { Missing, File, Gallery, Directory }
 
 data class RootChild(
@@ -82,7 +99,8 @@ sealed interface LabelNameError {
  * label folders are off, nothing touches the download directory: the label is
  * only a database row. When they are on, only the candidate folder is inspected
  * via [folderBlocksLabel]. A name that does not exist is a single exists check.
- * [rootChildren] still inventories the tree for restore. Accepting a name does
+ * Restore inventories the tree separately, on a background dispatcher, and does
+ * not list page files when a gallery sidecar is present. Accepting a name does
  * not migrate the library.
  * A filesystem failure is treated as "not blocked" so a temporarily unreadable
  * download location can still accept a name that is otherwise valid.

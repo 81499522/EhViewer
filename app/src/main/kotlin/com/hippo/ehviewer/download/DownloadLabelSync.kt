@@ -17,66 +17,107 @@ interface LabelFolderFs {
 
 data class ScannedDownload(val directory: Path, val dirname: String, val labelFolder: String?)
 
-fun scanDownloads(root: Path, fs: LabelFolderFs): List<ScannedDownload> {
-    val found = mutableListOf<ScannedDownload>()
+data class DownloadInventory(
+    val downloads: List<ScannedDownload>,
+    val children: List<RootChild>,
+    val directoriesInside: Map<String, List<Path>>,
+)
+
+/**
+ * One pass over the download root for restore and redundant-file cleanup.
+ *
+ * A gallery with `.ehviewer`, `ComicInfo.xml`, `{gid}.cbz`, or `{gid}.zip` is
+ * recognized from that sidecar. Its page files are not listed. A directory is
+ * listed only when it has no sidecar: a label folder (few children) or a
+ * page-only gallery. [onEach] runs before each directory so a caller can cancel.
+ */
+fun inventoryDownloadRoot(root: Path, fs: LabelFolderFs, onEach: () -> Unit = {}): DownloadInventory {
+    val downloads = mutableListOf<ScannedDownload>()
+    val children = mutableListOf<RootChild>()
+    val directoriesInside = LinkedHashMap<String, List<Path>>()
     for (child in fs.list(root)) {
-        if (!fs.isDirectory(child)) continue
-        if (fs.isGallery(child)) {
-            found += ScannedDownload(child, child.name, labelFolder = null)
-        } else {
-            for (nested in fs.list(child)) {
-                if (fs.isDirectory(nested) && fs.isGallery(nested)) {
-                    found += ScannedDownload(nested, nested.name, labelFolder = child.name)
-                }
-            }
+        val info = inspectDirectory(child, fs, onEach)
+        if (!info.directory) {
+            children += RootChild(child.name, directory = false, gallery = false, nestedGallery = false, emptyEnough = true)
+            continue
         }
+        if (info.gallery) {
+            downloads += ScannedDownload(child, child.name, labelFolder = null)
+            children += RootChild(child.name, directory = true, gallery = true, nestedGallery = false, emptyEnough = false)
+            continue
+        }
+        val nestedDirs = mutableListOf<Path>()
+        var nestedGallery = false
+        for (nested in info.entries) {
+            if (!fs.isDirectory(nested)) continue
+            nestedDirs += nested
+            val nestedInfo = inspectDirectory(nested, fs, onEach)
+            if (!nestedInfo.gallery) continue
+            nestedGallery = true
+            downloads += ScannedDownload(nested, nested.name, labelFolder = child.name)
+        }
+        directoriesInside[child.name] = nestedDirs
+        val names = info.entries.map { it.name }
+        children += RootChild(
+            name = child.name,
+            directory = true,
+            gallery = false,
+            nestedGallery = nestedGallery,
+            emptyEnough = names.isEmpty() || names.all { it == DOWNLOAD_NOMEDIA },
+        )
     }
-    return found
+    return DownloadInventory(downloads, children, directoriesInside)
 }
+
+fun scanDownloads(root: Path, fs: LabelFolderFs): List<ScannedDownload> = inventoryDownloadRoot(root, fs).downloads
 
 fun redundantDownloadDirs(
     root: Path,
     labelFolderNames: Set<String>,
     dirnameOf: (Long) -> String?,
     fs: LabelFolderFs,
+    onEach: () -> Unit = {},
 ): List<Path> {
+    val inventory = inventoryDownloadRoot(root, fs, onEach)
     val result = mutableListOf<Path>()
     fun consider(dir: Path) {
         val name = dir.name
         val gid = name.substringBefore('-').toLongOrNull() ?: return
         if (name != dirnameOf(gid)) result += dir
     }
-    for (child in fs.list(root)) {
-        if (!fs.isDirectory(child)) continue
-        val nestedGalleries = fs.list(child).filter { fs.isDirectory(it) && fs.isGallery(it) }
-        val labelFolder = child.name in labelFolderNames || (nestedGalleries.isNotEmpty() && !fs.isGallery(child))
-        if (labelFolder) {
-            fs.list(child).filter { fs.isDirectory(it) }.forEach(::consider)
-        } else {
-            consider(child)
+    for (child in inventory.children) {
+        if (!child.directory) continue
+        val path = root / child.name
+        val labelFolder = child.name in labelFolderNames || (child.nestedGallery && !child.gallery)
+        if (!labelFolder) {
+            consider(path)
+            continue
         }
+        // A known label directory that is itself a gallery was not opened above.
+        val nested = inventory.directoriesInside[child.name] ?: fs.list(path).filter { fs.isDirectory(it) }
+        nested.forEach(::consider)
     }
     return result
 }
 
-fun rootChildren(root: Path, fs: LabelFolderFs): List<RootChild> = fs.list(root).map { child ->
-    val directory = fs.isDirectory(child)
-    val nested = if (directory) fs.list(child) else emptyList()
-    val names = nested.map { it.name }
-    RootChild(
-        name = child.name,
-        directory = directory,
-        gallery = directory && fs.isGallery(child),
-        nestedGallery = nested.any { fs.isDirectory(it) && fs.isGallery(it) },
-        emptyEnough = names.isEmpty() || names.all { it == DOWNLOAD_NOMEDIA },
-    )
+fun rootChildren(root: Path, fs: LabelFolderFs): List<RootChild> = inventoryDownloadRoot(root, fs).children
+
+private class InspectedDir(val directory: Boolean, val gallery: Boolean, val entries: List<Path>)
+
+private fun inspectDirectory(path: Path, fs: LabelFolderFs, onEach: () -> Unit): InspectedDir {
+    onEach()
+    if (!fs.isDirectory(path)) return InspectedDir(directory = false, gallery = false, entries = emptyList())
+    if (fs.hasGalleryMarker(path)) return InspectedDir(directory = true, gallery = true, entries = emptyList())
+    val entries = fs.list(path)
+    return InspectedDir(directory = true, gallery = namesLookLikeGallery(entries.map { it.name }), entries = entries)
 }
 
 /**
  * Whether a label folder named [folder] cannot be placed directly under [root].
  *
- * This stats that one path. It does not list [root]. [rootChildren] is the full
- * inventory used by restore.
+ * This stats that one path. It does not list [root]. Restore uses
+ * [inventoryDownloadRoot], which does not list page files inside a gallery that
+ * has a sidecar.
  */
 fun folderBlocksLabel(root: Path, folder: String, fs: LabelFolderFs): Boolean {
     val path = root / folder
@@ -358,7 +399,9 @@ fun prepareRestoreFiles(
     reservedNames: Set<String>,
     blockedRootNames: Set<String>,
     fs: LabelFolderFs,
+    onEach: () -> Unit = {},
 ): List<RestoreWork> = scanned.map { item ->
+    onEach()
     val decision = decideRestore(item.labelFolder, foldersEnabled, existingLabels, reservedNames, blockedRootNames)
     if (!decision.moveToRoot) {
         return@map RestoreWork(

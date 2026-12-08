@@ -4,6 +4,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.runBlocking
 import okio.Path
 import okio.Path.Companion.toOkioPath
@@ -416,6 +417,93 @@ class DownloadLabelLayoutTest {
     }
 
     @Test
+    fun restoreAndCleanupDoNotListGalleryPageFiles() {
+        val fs = MarkerLibrary(rootGalleryCount = 300, nestedGalleryCount = 40)
+        val inventory = inventoryDownloadRoot(fs.root, fs)
+        assertEquals(1, fs.rootLists)
+        assertEquals(1, fs.labelLists)
+        assertTrue(fs.contentLists.isEmpty())
+        assertEquals(340, inventory.downloads.size)
+        assertEquals(setOf(null, "Read"), inventory.downloads.map { it.labelFolder }.toSet())
+        val read = inventory.children.single { it.name == "Read" }
+        assertTrue(read.nestedGallery)
+        assertFalse(read.gallery)
+        assertFalse(read.name in blockedFolderNames(inventory.children, emptySet()))
+        assertTrue("notes" in blockedFolderNames(inventory.children, emptySet()))
+        assertTrue("1000-item" in blockedFolderNames(inventory.children, emptySet()))
+        assertFalse("12-stray" in blockedFolderNames(inventory.children, emptySet()))
+
+        fs.reset()
+        val redundant = redundantDownloadDirs(fs.root, labelFolderNames = setOf("Read"), dirnameOf = { gid ->
+            when {
+                gid in 1000L until 1300L -> "$gid-item"
+                gid in 2000L until 2040L -> "$gid-nested"
+                else -> null
+            }
+        }, fs)
+        assertEquals(listOf("12-stray"), redundant.map { it.name })
+        assertEquals(1, fs.rootLists)
+        assertEquals(1, fs.labelLists)
+        assertTrue(fs.contentLists.isEmpty())
+
+        fs.reset()
+        val orphans = redundantDownloadDirs(fs.root, labelFolderNames = setOf("Read"), dirnameOf = { gid ->
+            when {
+                gid == 2000L -> null
+                gid in 1000L until 1300L -> "$gid-item"
+                gid in 2000L until 2040L -> "$gid-nested"
+                else -> null
+            }
+        }, fs)
+        assertEquals(setOf("2000-nested", "12-stray"), orphans.map { it.name }.toSet())
+        assertTrue(fs.contentLists.isEmpty())
+
+        fs.reset()
+        assertEquals(340, scanDownloads(fs.root, fs).size)
+        assertEquals(303, rootChildren(fs.root, fs).size)
+        assertTrue(fs.contentLists.isEmpty())
+    }
+
+    @Test
+    fun pageOnlyGalleryIsListedOnceAndCbzSidecarSkipsThePageList() {
+        val fs = MarkerLibrary(rootGalleryCount = 0, pageOnly = true, cbzOnly = true)
+        val scanned = scanDownloads(fs.root, fs).map { it.dirname }.toSet()
+        assertEquals(setOf("8-pages", "9-archived"), scanned)
+        assertEquals(listOf("8-pages"), fs.contentLists)
+        assertFalse(fs.contentLists.contains("9-archived"))
+    }
+
+    @Test
+    fun knownLabelThatIsAlsoAGalleryIsNotDeletedAsOneDirectory() {
+        val fs = MarkerLibrary(rootGalleryCount = 0, nestedGalleryCount = 1, labelIsGallery = true)
+        val scanned = scanDownloads(fs.root, fs)
+        assertTrue(scanned.none { it.dirname == "2000-nested" })
+        assertEquals(0, fs.labelLists)
+        val redundant = redundantDownloadDirs(fs.root, setOf("Read"), { null }, fs)
+        assertEquals(setOf("2000-nested", "12-stray"), redundant.map { it.name }.toSet())
+        assertEquals(1, fs.labelLists)
+        assertTrue(fs.contentLists.isEmpty())
+    }
+
+    @Test
+    fun inventoryStopsBetweenDirectoriesWhenCancelled() {
+        val fs = MarkerLibrary(rootGalleryCount = 50)
+        var seen = 0
+        var cancelled = false
+        try {
+            inventoryDownloadRoot(fs.root, fs) {
+                if (++seen == 3) throw CancellationException("stop")
+            }
+        } catch (_: CancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
+        assertEquals(3, seen)
+        assertTrue(fs.contentLists.isEmpty())
+        assertTrue(seen < 50)
+    }
+
+    @Test
     fun enableConflictsWhenLabelFolderMatchesAGalleryDirectory() = runBlocking {
         val fs = hostFs()
         val root = fs.root
@@ -577,6 +665,109 @@ class DownloadLabelLayoutTest {
 
         override fun writeEmpty(path: Path) {
             note("writeEmpty", path)
+        }
+    }
+
+    /**
+     * Root galleries and nested galleries have an `.ehviewer` sidecar. Listing one of
+     * those directories fails the test: restore and cleanup must not read page files.
+     */
+    private class MarkerLibrary(
+        private val rootGalleryCount: Int,
+        private val nestedGalleryCount: Int = 0,
+        private val pageOnly: Boolean = false,
+        private val cbzOnly: Boolean = false,
+        private val labelIsGallery: Boolean = false,
+    ) : LabelFolderFs {
+        val root = "/downloads".toPath()
+        val contentLists = mutableListOf<String>()
+        var rootLists = 0
+        var labelLists = 0
+
+        fun reset() {
+            contentLists.clear()
+            rootLists = 0
+            labelLists = 0
+        }
+
+        override fun exists(path: Path): Boolean {
+            if (path == root) return true
+            val parent = path.parent ?: return false
+            val name = path.name
+            if (parent == root) return rootChild(name)
+            if (parent == root / "Read" && nestedGalleryIndex(name) != null) return true
+            if (name == ".ehviewer") return markerGallery(parent)
+            if (parent == root / "9-archived" && name == "9.cbz") return cbzOnly
+            if (parent == root / "8-pages" && name == "00000001.jpg") return pageOnly
+            return false
+        }
+
+        override fun isDirectory(path: Path): Boolean {
+            if (path.name == "notes" || path.name == ".ehviewer" || path.name == "00000001.jpg" || path.name.endsWith(".cbz")) {
+                return false
+            }
+            return exists(path)
+        }
+
+        override fun list(path: Path): List<Path> {
+            if (path == root) {
+                rootLists++
+                return buildList {
+                    repeat(rootGalleryCount) { add(root / "${1000 + it}-item") }
+                    if (nestedGalleryCount > 0) add(root / "Read")
+                    if (pageOnly) add(root / "8-pages")
+                    if (cbzOnly) add(root / "9-archived")
+                    add(root / "12-stray")
+                    add(root / "notes")
+                }
+            }
+            if (path == root / "Read") {
+                labelLists++
+                return List(nestedGalleryCount) { root / "Read" / "${2000 + it}-nested" }
+            }
+            if (path == root / "8-pages") {
+                contentLists += path.name
+                return listOf(path / "00000001.jpg")
+            }
+            if (path == root / "12-stray") return emptyList()
+            contentLists += path.name
+            error("listed page files in $path")
+        }
+
+        override fun isGallery(path: Path): Boolean = error("gallery check listed $path")
+
+        override fun mkdirs(path: Path) = error("mkdirs $path")
+
+        override fun move(source: Path, target: Path) = error("move $source")
+
+        override fun delete(path: Path) = error("delete $path")
+
+        override fun writeEmpty(path: Path) = error("write $path")
+
+        private fun rootChild(name: String): Boolean = when (name) {
+            "Read" -> nestedGalleryCount > 0
+            "8-pages" -> pageOnly
+            "9-archived" -> cbzOnly
+            "12-stray", "notes" -> true
+            else -> rootGalleryIndex(name) != null
+        }
+
+        private fun markerGallery(path: Path): Boolean {
+            if (path.parent == root && rootGalleryIndex(path.name) != null) return true
+            if (path.parent == root / "Read" && nestedGalleryIndex(path.name) != null) return true
+            return path == root / "Read" && labelIsGallery
+        }
+
+        private fun rootGalleryIndex(name: String): Int? {
+            if (!name.endsWith("-item")) return null
+            val index = (name.substringBefore('-').toIntOrNull() ?: return null) - 1000
+            return index.takeIf { it in 0 until rootGalleryCount }
+        }
+
+        private fun nestedGalleryIndex(name: String): Int? {
+            if (!name.endsWith("-nested")) return null
+            val index = (name.substringBefore('-').toIntOrNull() ?: return null) - 2000
+            return index.takeIf { it in 0 until nestedGalleryCount }
         }
     }
 }

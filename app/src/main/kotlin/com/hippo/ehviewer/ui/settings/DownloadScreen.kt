@@ -51,6 +51,7 @@ import com.ehviewer.core.util.isAtLeastQ
 import com.ehviewer.core.util.launch
 import com.ehviewer.core.util.launchIO
 import com.ehviewer.core.util.logcat
+import com.ehviewer.core.util.withIOContext
 import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.asMutableState
@@ -76,10 +77,12 @@ import com.hippo.ehviewer.spider.speedLevelToSpeed
 import com.hippo.ehviewer.ui.Screen
 import com.hippo.ehviewer.ui.keepNoMediaFileStatus
 import com.hippo.ehviewer.ui.main.NavigationIcon
+import com.hippo.ehviewer.ui.tools.DialogState
 import com.hippo.ehviewer.ui.tools.awaitConfirmationOrCancel
 import com.hippo.ehviewer.ui.tools.dialog
 import com.hippo.ehviewer.util.AppConfig
 import com.hippo.ehviewer.util.ProgressDialog
+import com.hippo.ehviewer.util.bgWork
 import com.hippo.ehviewer.util.displayPath
 import com.hippo.ehviewer.util.displayString
 import com.hippo.ehviewer.util.requestPermission
@@ -87,7 +90,9 @@ import com.ramcosta.composedestinations.annotation.Destination
 import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import java.io.File
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
+import kotlinx.coroutines.ensureActive
 import moe.tarsin.coroutines.runSuspendCatching
 import moe.tarsin.snackbar
 import moe.tarsin.string
@@ -286,105 +291,140 @@ fun AnimatedVisibilityScope.DownloadScreen(navigator: DestinationsNavigator) = S
             }
             val restoreFailed = stringResource(id = R.string.settings_download_restore_failed)
             val defaultLabelName = stringResource(R.string.default_download_label_name)
-            WorkPreference(
+            Preference(
                 title = stringResource(id = R.string.settings_download_restore_download_items),
                 summary = stringResource(id = R.string.settings_download_restore_download_items_summary),
             ) {
-                var restoreDirCount = 0
-                suspend fun getRestoreItem(item: RestoreWork): RestoreItem? {
-                    if (item.failed || !item.directory.isDirectory) return null
-                    val file = item.directory
-                    return runSuspendCatching {
-                        val (gid, token) = file.find(SPIDER_INFO_FILENAME)?.let {
-                            readCompatFromPath(it)?.run {
-                                GalleryDetailUrlParser.Result(gid, token)
-                            }
-                        } ?: file.find(COMIC_INFO_FILE)?.let {
-                            readComicInfo(it)?.run {
-                                GalleryDetailUrlParser.parse(web)
-                            }
-                        } ?: return null
-                        val dirname = file.name
-                        if (DownloadManager.containDownloadInfo(gid)) {
-                            // Restore download dir to avoid redownload
-                            val dbdirname = EhDB.getDownloadDirname(gid)
-                            if (null == dbdirname || dirname != dbdirname) {
-                                EhDB.putDownloadDirname(gid, dirname)
-                                restoreDirCount++
-                            }
-                            val info = DownloadManager.getDownloadInfo(gid)
-                            if (info != null && item.fromLabelFolder && info.label != item.label) {
-                                runSuspendCatching { DownloadManager.changeLabel(listOf(info), item.label) }
-                                    .onSuccess { restoreDirCount++ }
-                                    .onFailure { logcat(it) }
-                            }
-                            return null
-                        }
-                        RestoreItem(dirname, gid, token, item.label)
-                    }.onFailure {
-                        logcat(it)
-                    }.getOrNull()
-                }
-                runSuspendCatching {
-                    val root = downloadLocation
-                    val prepared = DownloadLabelActions.prepareRestore(
-                        root = root,
-                        foldersEnabled = Settings.downloadLabelFolders.value,
-                        reservedNames = setOf(defaultLabelName),
-                    )
-                    val failedLabels = mutableSetOf<String>()
-                    prepared.filter { it.recreateLabel }.mapNotNull { it.label }.distinct().forEach { label ->
-                        runSuspendCatching { DownloadManager.addLabel(label) }.onFailure {
-                            logcat(it)
-                            failedLabels += label
-                        }
-                    }
-                    val restorable = prepared.filter { !it.failed && it.label !in failedLabels }
-                    val moveFailures = prepared.size - restorable.size
-                    val result = restorable.parMapNotNull { getRestoreItem(it) }.also {
-                        fillGalleryListByApi(it, EhUrl.referer)
-                    }
-                    if (result.isEmpty()) {
-                        launchSnackbar(RESTORE_COUNT_MSG(restoreDirCount))
-                    } else {
-                        val count = result.parMap {
-                            if (it.pages != 0) {
-                                EhDB.putDownloadDirname(it.gid, it.dirname)
-                                DownloadManager.restoreDownload(it.galleryInfo, it.dirname, it.label)
-                                SpiderDen(it.galleryInfo, it.dirname).writeComicInfo(false)
-                            }
-                        }.size
-                        launchSnackbar(RESTORE_COUNT_MSG(count + restoreDirCount))
-                    }
-                    if (moveFailures > 0) launchSnackbar(appCtx.getString(R.string.settings_download_restore_move_failed, moveFailures))
-                }.onFailure {
-                    logcat(it)
-                    launchSnackbar(restoreFailed)
+                launch {
+                    restoreDownloadItems(defaultLabelName, restoreFailed, ::launchSnackbar)
                 }
             }
-            WorkPreference(
+            Preference(
                 title = stringResource(id = R.string.settings_download_clean_redundancy),
                 summary = stringResource(id = R.string.settings_download_clean_redundancy_summary),
             ) {
-                val root = downloadLocation
-                val list = DownloadLabelActions.redundant(root)
-                if (list.isNotEmpty()) {
-                    awaitConfirmationOrCancel(
-                        confirmText = R.string.delete,
-                        title = R.string.settings_download_clean_redundancy,
-                    ) {
-                        LazyColumn {
-                            items(list) {
-                                Text(libraryRelativeName(it, root), modifier = Modifier.padding(vertical = 8.dp))
-                            }
-                        }
-                    }
-                }
-                val cnt = list.count { runCatching { it.delete() }.getOrNull() != null }
-                launchSnackbar(FINAL_CLEAR_REDUNDANCY_MSG(cnt))
+                launch { cleanRedundantDownloads(::launchSnackbar) }
             }
         }
     }
+}
+
+context(_: DialogState)
+private suspend fun restoreDownloadItems(defaultLabelName: String, restoreFailed: String, launchSnackbar: (String) -> Unit) {
+    val foldersEnabled = Settings.downloadLabelFolders.value
+    var restoreDirCount = 0
+    suspend fun getRestoreItem(item: RestoreWork): RestoreItem? {
+        if (item.failed || !item.directory.isDirectory) return null
+        val file = item.directory
+        return runSuspendCatching {
+            val (gid, token) = file.find(SPIDER_INFO_FILENAME)?.let {
+                readCompatFromPath(it)?.run {
+                    GalleryDetailUrlParser.Result(gid, token)
+                }
+            } ?: file.find(COMIC_INFO_FILE)?.let {
+                readComicInfo(it)?.run {
+                    GalleryDetailUrlParser.parse(web)
+                }
+            } ?: return null
+            val dirname = file.name
+            if (DownloadManager.containDownloadInfo(gid)) {
+                // Restore download dir to avoid redownload
+                val dbdirname = EhDB.getDownloadDirname(gid)
+                if (null == dbdirname || dirname != dbdirname) {
+                    EhDB.putDownloadDirname(gid, dirname)
+                    restoreDirCount++
+                }
+                val info = DownloadManager.getDownloadInfo(gid)
+                if (info != null && item.fromLabelFolder && info.label != item.label) {
+                    runSuspendCatching { DownloadManager.changeLabel(listOf(info), item.label) }
+                        .onSuccess { restoreDirCount++ }
+                        .onFailure { logcat("DownloadScreen", it) }
+                }
+                return null
+            }
+            RestoreItem(dirname, gid, token, item.label)
+        }.onFailure {
+            logcat("DownloadScreen", it)
+        }.getOrNull()
+    }
+    runSuspendCatching {
+        bgWork {
+            withIOContext {
+                // downloadLocation blocks on a settings read. Keep that, and the tree walk, off the UI thread.
+                val prepared = DownloadLabelActions.prepareRestore(
+                    root = downloadLocation,
+                    foldersEnabled = foldersEnabled,
+                    reservedNames = setOf(defaultLabelName),
+                )
+                val failedLabels = mutableSetOf<String>()
+                prepared.filter { it.recreateLabel }.mapNotNull { it.label }.distinct().forEach { label ->
+                    coroutineContext.ensureActive()
+                    runSuspendCatching { DownloadManager.addLabel(label) }.onFailure {
+                        logcat("DownloadScreen", it)
+                        failedLabels += label
+                    }
+                }
+                val restorable = prepared.filter { !it.failed && it.label !in failedLabels }
+                val moveFailures = prepared.size - restorable.size
+                val result = restorable.parMapNotNull { getRestoreItem(it) }.also {
+                    fillGalleryListByApi(it, EhUrl.referer)
+                }
+                if (result.isEmpty()) {
+                    launchSnackbar(RESTORE_COUNT_MSG(restoreDirCount))
+                } else {
+                    val count = result.parMap {
+                        coroutineContext.ensureActive()
+                        if (it.pages != 0) {
+                            EhDB.putDownloadDirname(it.gid, it.dirname)
+                            DownloadManager.restoreDownload(it.galleryInfo, it.dirname, it.label)
+                            SpiderDen(it.galleryInfo, it.dirname).writeComicInfo(false)
+                        }
+                    }.size
+                    launchSnackbar(RESTORE_COUNT_MSG(count + restoreDirCount))
+                }
+                if (moveFailures > 0) launchSnackbar(appCtx.getString(R.string.settings_download_restore_move_failed, moveFailures))
+            }
+        }
+    }.onFailure {
+        logcat("DownloadScreen", it)
+        launchSnackbar(restoreFailed)
+    }
+}
+
+context(_: DialogState)
+private suspend fun cleanRedundantDownloads(launchSnackbar: (String) -> Unit) {
+    val (root, list) = bgWork {
+        withIOContext {
+            val root = downloadLocation
+            root to DownloadLabelActions.redundant(root)
+        }
+    }
+    if (list.isEmpty()) {
+        launchSnackbar(FINAL_CLEAR_REDUNDANCY_MSG(0))
+        return
+    }
+    // The progress dialog is gone, so this confirmation can take input.
+    awaitConfirmationOrCancel(
+        confirmText = R.string.delete,
+        title = R.string.settings_download_clean_redundancy,
+    ) {
+        LazyColumn {
+            items(list) {
+                Text(libraryRelativeName(it, root), modifier = Modifier.padding(vertical = 8.dp))
+            }
+        }
+    }
+    val cnt = bgWork {
+        withIOContext {
+            var deleted = 0
+            for (path in list) {
+                coroutineContext.ensureActive()
+                if (runCatching { path.delete() }.isSuccess) deleted++
+            }
+            deleted
+        }
+    }
+    launchSnackbar(FINAL_CLEAR_REDUNDANCY_MSG(cnt))
 }
 
 private class RestoreItem(
