@@ -490,6 +490,12 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo, private val 
         }
 
         suspend fun <T> withLiveDownload(gid: Long, block: suspend (SpiderDen?) -> T): T {
+            // releaseSpiderQueen removes the queen before stop() finishes writing
+            // ComicInfo and spider info. Moving the gallery directory during that
+            // write fails, which is what changing a label right after an in-app
+            // download hits. Wait until those files are closed, then pause a queen
+            // that is still downloading.
+            awaitDownloadCleanup(gid)
             val queen = synchronized(this) { sQueenMap[gid] } ?: return block(null)
             return queen.pauseDownloads(block)
         }
