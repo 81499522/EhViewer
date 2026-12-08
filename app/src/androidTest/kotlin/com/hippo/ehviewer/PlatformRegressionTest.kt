@@ -81,7 +81,7 @@ class PlatformRegressionTest {
 
     @Test
     fun webViewUsesMobileUserAgentAndStoresCookies() = runBlocking {
-        val url = Url("https://native-regression.invalid")
+        val url = Url("https://native-regression.invalid/")
         val manager = getCookieManager()
         try {
             manager.setCookie(url, Cookie("platform_fixture", "value", path = "/", secure = true))

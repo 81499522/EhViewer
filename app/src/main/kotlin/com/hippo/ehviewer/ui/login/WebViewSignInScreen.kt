@@ -28,6 +28,7 @@ import com.hippo.ehviewer.util.setDefaultSettings
 import com.ramcosta.composedestinations.annotation.Destination
 import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -35,6 +36,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import moe.tarsin.coroutines.runSuspendCatching
 import moe.tarsin.snackbar
 import splitties.init.appCtx
+
+private suspend fun publishIdentityQuietly(): Boolean = try {
+    EhCookieStore.publishIdentityCookies()
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: Exception) {
+    EhCookieStore.identityCookies() == IdentityCookies.Present
+}
 
 @Destination<RootGraph>
 @Composable
@@ -53,14 +62,21 @@ fun AnimatedVisibilityScope.WebViewSignInScreen(navigator: DestinationsNavigator
                 }
                 showWebView = true
                 suspend fun awaitForumSession() {
-                    snapshotFlow { state.lastLoadedUrl.takeIf { state.loadingState == LoadingState.Finished } }.filterNotNull().first { url ->
-                        val webView = state.webView ?: return@first false
-                        if (!webView.confirmsForumSession(url)) return@first false
-
-                        withTimeoutOrNull(2_000) {
-                            while (EhCookieStore.identityCookies() != IdentityCookies.Present) delay(50)
-                            webView.url == url
-                        } == true
+                    while (true) {
+                        val page = snapshotFlow {
+                            state.lastLoadedUrl.takeIf { state.loadingState == LoadingState.Finished }
+                        }.filterNotNull().first()
+                        val webView = state.webView
+                        if (webView != null && webView.confirmsForumSession(page)) {
+                            // Stay on this document until the identity cookies are visible to the gallery hosts.
+                            // A short window tied to one load used to give up while the success page was still showing.
+                            while (webView.url == page) {
+                                if (publishIdentityQuietly()) return
+                                delay(50)
+                            }
+                        }
+                        snapshotFlow { state.loadingState to state.lastLoadedUrl }
+                            .first { (loading, url) -> loading != LoadingState.Finished || url != page }
                     }
                 }
 

@@ -11,10 +11,12 @@ import com.hippo.ehviewer.client.EhUrl
 import com.hippo.ehviewer.client.SiteAccess
 import com.hippo.ehviewer.client.exception.EhException
 import com.hippo.ehviewer.client.exception.NotLoggedInException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -91,9 +93,42 @@ internal suspend fun signOutSession() = changeSession {
 
 internal fun reconcileSession(history: Boolean, identity: IdentityCookies): Boolean = history && identity == IdentityCookies.Present
 
-internal suspend fun reconcileStoredSession() = Settings.withMutableSnapshot {
-    if (it[Settings.hasSignedIn] && !reconcileSession(true, EhCookieStore.identityCookies())) {
-        it[Settings.hasSignedIn] = false
+internal data class SignInReconciliation(val hasSignedIn: Boolean, val needSignIn: Boolean)
+
+internal fun reconcileSignIn(hasSignedIn: Boolean, needSignIn: Boolean, identity: IdentityCookies): SignInReconciliation = when (identity) {
+    IdentityCookies.Present -> SignInReconciliation(hasSignedIn = true, needSignIn = false)
+    IdentityCookies.Missing, IdentityCookies.Incomplete -> if (hasSignedIn) {
+        SignInReconciliation(hasSignedIn = false, needSignIn = true)
+    } else {
+        SignInReconciliation(hasSignedIn = false, needSignIn = needSignIn)
+    }
+}
+
+internal suspend fun reconcileStoredSession() {
+    EhCookieStore.prepare()
+    val saved = Settings.snapshot()
+    var identity = EhCookieStore.identityCookies()
+    // A cold WebView store can report an empty jar once. Don't treat that as sign-out.
+    if (saved[Settings.hasSignedIn] && identity == IdentityCookies.Missing) {
+        var attempt = 0
+        while (identity == IdentityCookies.Missing && attempt < 2) {
+            delay(200)
+            identity = EhCookieStore.identityCookies()
+            attempt++
+        }
+    }
+    try {
+        EhCookieStore.publishIdentityCookies()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        // Keep whatever the store already returned and decide from that.
+    }
+    identity = EhCookieStore.identityCookies()
+    Settings.withMutableSnapshot {
+        val decision = reconcileSignIn(it[Settings.hasSignedIn], it[Settings.needSignIn], identity)
+        if (it[Settings.hasSignedIn] != decision.hasSignedIn) it[Settings.hasSignedIn] = decision.hasSignedIn
+        if (it[Settings.needSignIn] != decision.needSignIn) it[Settings.needSignIn] = decision.needSignIn
     }
 }
 

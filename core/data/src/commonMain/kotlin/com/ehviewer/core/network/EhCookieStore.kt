@@ -3,6 +3,7 @@ package com.ehviewer.core.network
 import io.ktor.client.plugins.cookies.AcceptAllCookiesStorage
 import io.ktor.client.plugins.cookies.CookiesStorage
 import io.ktor.http.Cookie
+import io.ktor.http.CookieEncoding
 import io.ktor.http.URLBuilder
 import io.ktor.http.URLProtocol
 import io.ktor.http.Url
@@ -23,6 +24,9 @@ private const val KEY_IPB_MEMBER_ID = "ipb_member_id"
 private const val KEY_IPB_PASS_HASH = "ipb_pass_hash"
 private const val KEY_IGNEOUS = "igneous"
 private const val KEY_UTMP_NAME = "__utmp"
+private const val DOMAIN_E = ".e-hentai.org"
+private const val DOMAIN_EX = ".exhentai.org"
+private const val IDENTITY_MAX_AGE_SECONDS = 60 * 60 * 24 * 365
 private val authenticationCookies = setOf(KEY_IPB_MEMBER_ID, KEY_IPB_PASS_HASH, KEY_IGNEOUS)
 
 open class WebViewCookieStorage internal constructor(private val manager: CookieManager) : CookiesStorage {
@@ -32,6 +36,8 @@ open class WebViewCookieStorage internal constructor(private val manager: Cookie
     private val forums = URLBuilder(URLProtocol.HTTPS, "forums.e-hentai.org").build()
     private val tipsCookie = Cookie(name = "nw", value = "1")
 
+    suspend fun prepare() = manager.prepare()
+
     suspend fun removeAllCookies() = mutate {
         manager.removeAllCookies()
         check(identityCookies() == IdentityCookies.Missing) { "WebView did not clear the saved session" }
@@ -39,13 +45,25 @@ open class WebViewCookieStorage internal constructor(private val manager: Cookie
     }
 
     fun identityCookies(): IdentityCookies {
-        val eCookies = manager.getCookies(urlE).orEmpty()
-        if (!eCookies[KEY_IPB_MEMBER_ID].isNullOrBlank() && !eCookies[KEY_IPB_PASS_HASH].isNullOrBlank()) {
-            return IdentityCookies.Present
-        }
-        val hasPartialIdentity = sequenceOf(eCookies, manager.getCookies(urlEx).orEmpty(), manager.getCookies(forums).orEmpty())
+        if (identityPair(urlE) != null) return IdentityCookies.Present
+        val hasPartialIdentity = sequenceOf(manager.getCookies(urlE), manager.getCookies(urlEx), manager.getCookies(forums))
+            .filterNotNull()
             .any { cookies -> authenticationCookies.any { !cookies[it].isNullOrBlank() } }
         return if (hasPartialIdentity) IdentityCookies.Incomplete else IdentityCookies.Missing
+    }
+
+    /**
+     * Forum login stores `ipb_member_id` and `ipb_pass_hash` on `forums.e-hentai.org`.
+     * Gallery requests only send cookies visible to `e-hentai.org` / `exhentai.org`, so copy a
+     * complete pair onto those parent domains and give it an explicit lifetime before flush.
+     */
+    suspend fun publishIdentityCookies(): Boolean = mutate {
+        for ((url, cookie) in identityRefreshWrites()) {
+            manager.setCookie(url, cookie)
+        }
+        val present = identityCookies() == IdentityCookies.Present
+        if (present) manager.flush()
+        present
     }
 
     suspend fun clearIgneous() = mutate {
@@ -65,6 +83,10 @@ open class WebViewCookieStorage internal constructor(private val manager: Cookie
                 if (cookie.name in authenticationCookies) installedIdentity.add(url to cookie)
                 manager.setCookie(url, cookie)
             }
+            for ((url, cookie) in identityRefreshWrites()) {
+                installedIdentity.add(url to cookie)
+                manager.setCookie(url, cookie)
+            }
             check(identityCookies() == IdentityCookies.Present) { "The login did not establish a session" }
             manager.flush()
         } catch (failure: Exception) {
@@ -76,6 +98,38 @@ open class WebViewCookieStorage internal constructor(private val manager: Cookie
             throw failure
         }
     }
+
+    private fun identityPair(url: Url): Pair<String, String>? {
+        val cookies = manager.getCookies(url) ?: return null
+        val id = cookies[KEY_IPB_MEMBER_ID]?.takeIf { it.isNotBlank() } ?: return null
+        val hash = cookies[KEY_IPB_PASS_HASH]?.takeIf { it.isNotBlank() } ?: return null
+        return id to hash
+    }
+
+    private fun identityRefreshWrites(): List<Pair<Url, Cookie>> {
+        val source = identityPair(urlE) ?: identityPair(forums) ?: identityPair(urlEx) ?: return emptyList()
+        return buildList {
+            if (identityPair(urlE) == null) {
+                add(urlE to identityCookie(KEY_IPB_MEMBER_ID, source.first, DOMAIN_E))
+                add(urlE to identityCookie(KEY_IPB_PASS_HASH, source.second, DOMAIN_E))
+            }
+            if (identityPair(urlEx) == null) {
+                add(urlEx to identityCookie(KEY_IPB_MEMBER_ID, source.first, DOMAIN_EX))
+                add(urlEx to identityCookie(KEY_IPB_PASS_HASH, source.second, DOMAIN_EX))
+            }
+        }
+    }
+
+    private fun identityCookie(name: String, value: String, domain: String) = Cookie(
+        name = name,
+        value = value,
+        encoding = CookieEncoding.RAW,
+        maxAge = IDENTITY_MAX_AGE_SECONDS,
+        domain = domain,
+        path = "/",
+        secure = true,
+        httpOnly = true,
+    )
 
     private suspend fun <T> mutate(block: suspend () -> T): T = mutations.withLock {
         // Once submitted, WebView cannot cancel a mutation. Keep the lock until its callback.
@@ -96,7 +150,7 @@ open class WebViewCookieStorage internal constructor(private val manager: Cookie
         )
     }
 
-    fun isCloudflareBypassed() = manager.getCookies(urlE)?.containsKey("cf_clearance") == true
+    fun isCloudflareBypassed() = sequenceOf(urlE, urlEx, forums).any { manager.getCookies(it)?.containsKey("cf_clearance") == true }
 
     fun flush() = manager.flush()
 
