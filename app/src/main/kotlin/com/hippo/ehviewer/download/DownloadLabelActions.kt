@@ -90,6 +90,7 @@ object DownloadLabelActions {
         fs = fs,
         around = ::around,
         allowMediaScan = Settings.mediaScan.value,
+        knownLabels = DownloadManager.labelList.map { it.label },
     ).requireApplied()
 
     suspend fun rename(from: String, to: String, galleries: List<GalleryPlacement>): LabelSyncStatus = renameLabeledGalleries(

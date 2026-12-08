@@ -215,7 +215,17 @@ suspend fun relocateLabeledGalleries(
     foldersEnabled: Boolean,
     fs: LabelFolderFs,
     allowMediaScan: Boolean? = null,
-): LabelSyncStatus = relocateLabeledGalleries(root, galleries, toLabel, foldersEnabled, fs, ::moveInPlace, allowMediaScan)
+    knownLabels: Collection<String> = emptyList(),
+): LabelSyncStatus = relocateLabeledGalleries(
+    root,
+    galleries,
+    toLabel,
+    foldersEnabled,
+    fs,
+    ::moveInPlace,
+    allowMediaScan,
+    knownLabels,
+)
 
 suspend fun relocateLabeledGalleries(
     root: Path,
@@ -225,22 +235,53 @@ suspend fun relocateLabeledGalleries(
     fs: LabelFolderFs,
     around: suspend (gid: Long?, destination: Path, body: suspend () -> Unit) -> Unit,
     allowMediaScan: Boolean? = null,
+    knownLabels: Collection<String> = emptyList(),
 ): LabelSyncStatus {
     if (!foldersEnabled) return LabelSyncStatus.Applied(0)
     val ensure = toLabel?.let(::folderNameOrNull)?.let { listOf(root / it) }.orEmpty()
-    val primary = galleries.mapNotNull { placementMove(root, it, toLabel, foldersEnabled = true) }
-    val fallback = galleries.mapNotNull { item ->
-        if (toLabel.isNullOrBlank() || item.dirname.isEmpty()) return@mapNotNull null
-        val folder = folderNameOrNull(toLabel) ?: return@mapNotNull null
-        val move = PlannedMove(item.gid, root / item.dirname, root / folder / item.dirname)
-        move.takeIf { it.source != it.target }
+    val moves = galleries.mapNotNull { item ->
+        val target = resolveGalleryDownloadDir(root, item.dirname, toLabel, true)
+        val source = locateDownloadDir(root, item, target, knownLabels, fs) ?: return@mapNotNull null
+        PlannedMove(item.gid, source, target)
     }
     return applyPlan(
-        LabelLayoutPlan(moves = (primary + fallback).distinct(), ensureDirectories = ensure),
+        LabelLayoutPlan(moves = moves, ensureDirectories = ensure),
         fs,
         around,
         allowMediaScan = allowMediaScan,
     )
+}
+
+/**
+ * Directory that should move for [item].
+ *
+ * An in-app download is stored from the label it had when the first file was
+ * written. That can disagree with the database after a failed move, so look at
+ * the recorded label, the download root, then the other label folders. One
+ * gallery produces one move; a second candidate is not attempted after the
+ * first succeeds, which used to leave the destination in place and fail the retry.
+ */
+internal fun locateDownloadDir(
+    root: Path,
+    item: GalleryPlacement,
+    target: Path,
+    knownLabels: Collection<String>,
+    fs: LabelFolderFs,
+): Path? {
+    if (item.dirname.isEmpty()) return null
+    val expected = resolveGalleryDownloadDir(root, item.dirname, item.label, true)
+    if (expected == target) return null
+    if (fs.exists(expected)) return expected
+    val flat = root / item.dirname
+    if (flat != target && flat != expected && fs.exists(flat)) return flat
+    for (label in knownLabels) {
+        if (label == item.label) continue
+        val folder = folderNameOrNull(label) ?: continue
+        val nested = root / folder / item.dirname
+        if (nested == target || nested == expected || nested == flat) continue
+        if (fs.exists(nested)) return nested
+    }
+    return null
 }
 
 suspend fun renameLabeledGalleries(
@@ -363,23 +404,41 @@ private fun relocateFile(move: PlannedMove, fs: LabelFolderFs): Boolean {
     if (move.source == move.target) return false
     var moved = false
     try {
-        when {
-            !fs.exists(move.source) && fs.exists(move.target) -> return false
-            !fs.exists(move.source) -> return false
-            fs.exists(move.target) -> throw IOException("Both '${move.source}' and '${move.target}' exist")
-            else -> {
-                move.target.parent?.let { fs.mkdirs(it) }
-                fs.move(move.source, move.target)
-                moved = true
-                return true
-            }
-        }
+        if (!fs.exists(move.source)) return false
+        prepareMoveTarget(move.source, move.target, fs)
+        move.target.parent?.let { fs.mkdirs(it) }
+        fs.move(move.source, move.target)
+        moved = true
+        return true
     } catch (cancel: CancellationException) {
         throw TransferException(moved, move, cancel)
     } catch (error: Exception) {
         throw TransferException(moved, move, error)
     }
 }
+
+/**
+ * Make [target] absent so [source] can take its place.
+ *
+ * A failed copy leaves the destination beside the original. When every file at
+ * the destination is also in the source, that destination is removed and the
+ * source is moved again. A destination that has a file the source does not is
+ * left untouched and the move fails, so those files are not deleted.
+ */
+private fun prepareMoveTarget(source: Path, target: Path, fs: LabelFolderFs) {
+    if (!fs.exists(target)) return
+    if (!fs.isDirectory(target)) throw IOException("Both '$source' and '$target' exist")
+    if (deleteIfVacant(target, fs)) return
+    val sourceNames = entryNames(source, fs)
+    val targetNames = entryNames(target, fs)
+    if (targetNames.all { it in sourceNames }) {
+        fs.delete(target)
+        return
+    }
+    throw IOException("Both '$source' and '$target' exist")
+}
+
+private fun entryNames(dir: Path, fs: LabelFolderFs): Set<String> = fs.list(dir).map { it.name }.filter { it != DOWNLOAD_NOMEDIA }.toSet()
 
 private suspend fun transfer(
     source: Path,

@@ -137,6 +137,74 @@ class DownloadLabelLayoutTest {
     }
 
     @Test
+    fun relabelWithFoldersOffLeavesTheDownloadWhereItIs() = runBlocking {
+        val fs = hostFs()
+        val root = fs.root
+        fs.gallery(root / "8-book")
+        val status = relocateLabeledGalleries(
+            root,
+            listOf(GalleryPlacement(8, "8-book", null)),
+            "Done",
+            foldersEnabled = false,
+            fs,
+        )
+        assertEquals(LabelSyncStatus.Applied(0), status)
+        assertTrue(fs.isGallery(root / "8-book"))
+        assertFalse(fs.exists(root / "Done"))
+    }
+
+    @Test
+    fun relabelFindsADownloadStoredUnderADifferentLabel() = runBlocking {
+        val fs = hostFs()
+        val root = fs.root
+        fs.gallery(root / "Old" / "8-book")
+        fs.file(root / "Old" / "8-book" / "00000001.jpg", "page")
+        val status = relocateLabeledGalleries(
+            root = root,
+            galleries = listOf(GalleryPlacement(8, "8-book", null)),
+            toLabel = "New",
+            foldersEnabled = true,
+            fs = fs,
+            knownLabels = listOf("Old", "New"),
+        )
+        assertTrue(status is LabelSyncStatus.Applied)
+        assertEquals("page", fs.read(root / "New" / "8-book" / "00000001.jpg"))
+        assertFalse(fs.exists(root / "Old" / "8-book"))
+        assertFalse(fs.exists(root / "8-book"))
+    }
+
+    @Test
+    fun relabelReplacesALeftoverTargetAndRefusesOneWithExtraFiles() = runBlocking {
+        val fs = hostFs()
+        val root = fs.root
+        fs.gallery(root / "8-book")
+        fs.file(root / "8-book" / "00000001.jpg", "page")
+        fs.mkdirs(root / "Done" / "8-book")
+        fs.writeEmpty(root / "Done" / "8-book" / DOWNLOAD_NOMEDIA)
+        val vacant = relocateLabeledGalleries(root, listOf(GalleryPlacement(8, "8-book", null)), "Done", true, fs)
+        assertTrue(vacant is LabelSyncStatus.Applied)
+        assertEquals("page", fs.read(root / "Done" / "8-book" / "00000001.jpg"))
+        assertFalse(fs.exists(root / "8-book"))
+
+        fs.gallery(root / "9-book")
+        fs.file(root / "9-book" / "00000001.jpg", "full")
+        fs.gallery(root / "Later" / "9-book")
+        val duplicate = relocateLabeledGalleries(root, listOf(GalleryPlacement(9, "9-book", null)), "Later", true, fs)
+        assertTrue(duplicate is LabelSyncStatus.Applied)
+        assertEquals("full", fs.read(root / "Later" / "9-book" / "00000001.jpg"))
+        assertFalse(fs.exists(root / "9-book"))
+
+        fs.gallery(root / "10-book")
+        fs.gallery(root / "Keep" / "10-book")
+        fs.file(root / "Keep" / "10-book" / "note.txt", "keep")
+        val blocked = relocateLabeledGalleries(root, listOf(GalleryPlacement(10, "10-book", null)), "Keep", true, fs)
+        assertTrue(blocked is LabelSyncStatus.Failed)
+        assertFalse((blocked as LabelSyncStatus.Failed).rollbackFailed)
+        assertTrue(fs.isGallery(root / "10-book"))
+        assertEquals("keep", fs.read(root / "Keep" / "10-book" / "note.txt"))
+    }
+
+    @Test
     fun renameDeleteAndRelabelMoveGalleryDirectories() = runBlocking {
         val fs = hostFs()
         val root = fs.root
@@ -411,6 +479,8 @@ class DownloadLabelLayoutTest {
             asFile(path).parentFile?.mkdirs()
             asFile(path).writeText(text)
         }
+
+        fun read(path: Path) = asFile(path).readText()
 
         private fun asFile(path: Path) = File(path.toString())
     }

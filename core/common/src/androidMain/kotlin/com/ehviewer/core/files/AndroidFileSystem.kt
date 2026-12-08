@@ -52,21 +52,42 @@ class AndroidFileSystem(context: Context) : FileSystem() {
     }
 
     override fun copy(source: Path, target: Path) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && copyWithSendfile(source, target)) return
+        // sendfile and a single transferTo both stop early on some provider descriptors
+        // and report success. A gallery move would then delete the only complete copy.
+        copyWithStreams(source, target)
+    }
+
+    private fun copyWithSendfile(source: Path, target: Path): Boolean {
+        try {
             source.openFileDescriptor("r").use { src ->
+                val size = Os.fstat(src.fileDescriptor).st_size
+                // A content descriptor can report st_size 0 for a file that has bytes.
+                // Treating that as a finished copy would delete the only complete source.
+                if (size <= 0) return false
                 target.openFileDescriptor("wt").use { dst ->
-                    try {
-                        Os.sendfile(dst.fileDescriptor, src.fileDescriptor, Int64Ref(0), Long.MAX_VALUE)
-                        return
-                    } catch (_: ErrnoException) {}
+                    val copied = Os.sendfile(dst.fileDescriptor, src.fileDescriptor, Int64Ref(0), size)
+                    return copied == size
                 }
             }
+        } catch (_: ErrnoException) {
+            return false
+        } catch (_: IOException) {
+            return false
         }
+    }
 
-        // Fallback to transferTo if sendfile is not available or fails
-        source.inputStream().use { src ->
-            target.outputStream().use { dst ->
-                src.channel.transferTo(0, Long.MAX_VALUE, dst.channel)
+    private fun copyWithStreams(source: Path, target: Path) {
+        source.inputStream().use { input ->
+            target.outputStream().use { output ->
+                val buffer = ByteArray(STREAM_COPY_BUFFER)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    if (count == 0) throw IOException("Copy made no progress: $source")
+                    output.write(buffer, 0, count)
+                }
+                output.flush()
             }
         }
     }
@@ -85,9 +106,14 @@ class AndroidFileSystem(context: Context) : FileSystem() {
             }
         }
 
-        dir.parent?.runCatching {
+        val created = dir.parent?.runCatching {
             DocumentsContract.createDocument(contentResolver, toUri(), Document.MIME_TYPE_DIR, dir.name)
-        }?.getOrNull() ?: throw IOException("Failed to create directory: $dir")
+        }?.getOrNull()
+        // A provider can report the directory as missing and then reject create because it
+        // already exists. Recheck before failing the label move that needed this parent.
+        if (created == null && metadataOrNull(dir)?.isDirectory != true) {
+            throw IOException("Failed to create directory: $dir")
+        }
     }
 
     override fun createSymlink(source: Path, target: Path) {
@@ -126,11 +152,34 @@ class AndroidFileSystem(context: Context) : FileSystem() {
                 physicalFileSystem.delete(fileOrDirectory, mustExist)
             }
         } else {
-            delete(fileOrDirectory, mustExist)
+            deleteSafTree(fileOrDirectory, mustExist)
         }
     }
 
-    override fun list(dir: Path): List<Path> = list(dir, throwOnFailure = true)!!
+    /**
+     * Some providers refuse to delete a non-empty directory in one call. Remove
+     * the children first so a copied gallery can be deleted after a cross-folder move.
+     */
+    private fun deleteSafTree(path: Path, mustExist: Boolean) {
+        if (metadataOrNull(path) == null) {
+            if (mustExist) throw FileNotFoundException("$path does not exist")
+            return
+        }
+        if (deleteDocument(path)) return
+        listOrNull(path)?.forEach { child -> deleteSafTree(child, mustExist = false) }
+        if (!deleteDocument(path)) throw IOException("Failed to delete $path")
+    }
+
+    private fun deleteDocument(path: Path): Boolean {
+        var uri = path.toUri()
+        if (uri.isCifsDocument() && metadataOrNull(path)?.isDirectory == true) {
+            uri = DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getDocumentId(uri) + '/')
+        }
+        return runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }.getOrDefault(false)
+    }
+
+    override fun list(dir: Path): List<Path> = list(dir, throwOnFailure = true)
+        ?: throw FileNotFoundException("Failed to list $dir")
 
     override fun listOrNull(dir: Path): List<Path>? = list(dir, throwOnFailure = false)
 
@@ -249,31 +298,34 @@ class AndroidFileSystem(context: Context) : FileSystem() {
                 physicalFileSystem.atomicMove(source, target)
                 return
             } catch (first: IOException) {
+                if (metadataOrNull(source) == null && metadataOrNull(target) != null) return
                 if (metadataOrNull(target) != null) throw first
-                copyRecursively(source, target)
-                deleteRecursively(source)
+            }
+        } else {
+            val sourceParent = source.parent ?: throw IOException("Missing parent for $source")
+            if (sourceParent == parent) {
+                atomicMove(source, target)
+                return
+            }
+            val moved = runCatching {
+                DocumentsContract.moveDocument(contentResolver, source.toUri(), sourceParent.toUri(), parent.toUri())
+            }.getOrNull()
+            if (moved != null) {
+                if (source.name != target.name) {
+                    val renamed = runCatching { DocumentsContract.renameDocument(contentResolver, moved, target.name) }.getOrNull()
+                    if (renamed == null && Build.VERSION.SDK_INT != Build.VERSION_CODES.P) {
+                        throw IOException("Moved $source into $parent but could not rename it to ${target.name}")
+                    }
+                }
                 return
             }
         }
-        val sourceParent = source.parent ?: throw IOException("Missing parent for $source")
-        if (sourceParent == parent) {
-            atomicMove(source, target)
-            return
-        }
-        val moved = runCatching {
-            DocumentsContract.moveDocument(contentResolver, source.toUri(), sourceParent.toUri(), parent.toUri())
-        }.getOrNull()
-        if (moved == null) {
-            copyRecursively(source, target)
-            deleteRecursively(source)
-            return
-        }
-        if (source.name != target.name) {
-            val renamed = runCatching { DocumentsContract.renameDocument(contentResolver, moved, target.name) }.getOrNull()
-            if (renamed == null && Build.VERSION.SDK_INT != Build.VERSION_CODES.P) {
-                throw IOException("Moved $source into $parent but could not rename it to ${target.name}")
-            }
-        }
+        // moveDocument returns null when the provider cannot rename the directory, which
+        // Samsung's external storage provider does for a gallery folder. Copy, then delete
+        // the source. A failed copy removes its own partial destination. A failed source
+        // delete keeps the destination: it holds the bytes the source may already have lost.
+        copyRecursively(source, target)
+        deleteRecursively(source)
     }
 
     private fun copyRecursively(source: Path, target: Path) {
@@ -299,3 +351,5 @@ class AndroidFileSystem(context: Context) : FileSystem() {
 private fun Path.isPhysicalFile() = toString().startsWith('/')
 
 private fun Uri.isCifsDocument() = authority == "com.wa2c.android.cifsdocumentsprovider.documents"
+
+private const val STREAM_COPY_BUFFER = 64 * 1024
