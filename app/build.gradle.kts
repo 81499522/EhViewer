@@ -83,7 +83,7 @@ android {
     defaultConfig {
         applicationId = "moe.tarsin.ehviewer"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 180081084
+        versionCode = 180081085
         versionName = if (snapshot) {
             "$releaseVersion-SNAPSHOT"
         } else {
