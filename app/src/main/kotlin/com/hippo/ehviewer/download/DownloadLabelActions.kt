@@ -14,6 +14,8 @@ import com.ehviewer.core.util.withIOContext
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.spider.SpiderQueen
 import java.io.IOException
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okio.Path
@@ -112,33 +114,55 @@ object DownloadLabelActions {
         around = ::around,
     ).requireApplied()
 
-    fun scan(root: Path): List<ScannedDownload> = scanDownloads(root, fs)
+    suspend fun scan(root: Path): List<ScannedDownload> {
+        val job = coroutineContext
+        return withIOContext { inventoryDownloadRoot(root, fs) { job.ensureActive() }.downloads }
+    }
 
-    fun prepareRestore(root: Path, foldersEnabled: Boolean, reservedNames: Set<String>): List<RestoreWork> {
+    /**
+     * Copies the label list, then walks the download tree on the IO dispatcher.
+     * The walk stops when the caller is cancelled.
+     */
+    suspend fun prepareRestore(root: Path, foldersEnabled: Boolean, reservedNames: Set<String>): List<RestoreWork> {
         val labels = DownloadManager.labelList.map { it.label }
         val folders = labels.mapNotNull(::folderNameOrNull).toSet()
-        return prepareRestoreFiles(
-            root = root,
-            scanned = scanDownloads(root, fs),
-            foldersEnabled = foldersEnabled,
-            existingLabels = labels,
-            reservedNames = reservedNames,
-            blockedRootNames = blockedFolderNames(rootChildren(root, fs), folders),
-            fs = fs,
-        )
+        val job = coroutineContext
+        return withIOContext {
+            val inventory = inventoryDownloadRoot(root, fs) { job.ensureActive() }
+            prepareRestoreFiles(
+                root = root,
+                scanned = inventory.downloads,
+                foldersEnabled = foldersEnabled,
+                existingLabels = labels,
+                reservedNames = reservedNames,
+                blockedRootNames = blockedFolderNames(inventory.children, folders),
+                fs = fs,
+                onEach = { job.ensureActive() },
+            )
+        }
     }
 
-    fun blockedRootNames(): Set<String> {
+    suspend fun blockedRootNames(): Set<String> {
         val folders = DownloadManager.labelList.mapNotNull { folderNameOrNull(it.label) }.toSet()
-        return blockedFolderNames(rootChildren(downloadLocation, fs), folders)
+        val job = coroutineContext
+        return withIOContext {
+            blockedFolderNames(inventoryDownloadRoot(downloadLocation, fs) { job.ensureActive() }.children, folders)
+        }
     }
 
-    fun redundant(root: Path): List<Path> = redundantDownloadDirs(
-        root = root,
-        labelFolderNames = DownloadManager.labelList.mapNotNull { folderNameOrNull(it.label) }.toSet(),
-        dirnameOf = { gid -> DownloadManager.getDownloadInfo(gid)?.dirname },
-        fs = fs,
-    )
+    suspend fun redundant(root: Path): List<Path> {
+        val labelFolderNames = DownloadManager.labelList.mapNotNull { folderNameOrNull(it.label) }.toSet()
+        val job = coroutineContext
+        return withIOContext {
+            redundantDownloadDirs(
+                root = root,
+                labelFolderNames = labelFolderNames,
+                dirnameOf = { gid -> DownloadManager.getDownloadInfo(gid)?.dirname },
+                fs = fs,
+                onEach = { job.ensureActive() },
+            )
+        }
+    }
 
     suspend fun syncDownloadNoMedia(root: Path, allowMediaScan: Boolean) {
         if (!fs.isDirectory(root)) return
@@ -200,7 +224,8 @@ private object OkioLabelFolderFs : LabelFolderFs {
     }
 
     override fun isGallery(path: Path): Boolean {
-        if (!path.isDirectory) return false
-        return namesLookLikeGallery(path.list().map { it.name })
+        if (!isDirectory(path)) return false
+        if (hasGalleryMarker(path)) return true
+        return namesLookLikeGallery(list(path).map { it.name })
     }
 }
