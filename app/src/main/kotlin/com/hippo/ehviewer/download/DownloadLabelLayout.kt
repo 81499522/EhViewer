@@ -75,6 +75,42 @@ sealed interface LabelNameError {
     data class GalleryCollision(val folder: String) : LabelNameError
 }
 
+/**
+ * Accept or reject a new or renamed download label.
+ *
+ * Blank, reserved, duplicate, and sanitized-folder checks are in memory. When
+ * label folders are off, nothing touches the download directory: the label is
+ * only a database row. When they are on, only the candidate folder is inspected
+ * via [folderBlocksLabel]. A name that does not exist is a single exists check.
+ * [rootChildren] still inventories the tree for restore. Accepting a name does
+ * not migrate the library.
+ * A filesystem failure is treated as "not blocked" so a temporarily unreadable
+ * download location can still accept a name that is otherwise valid.
+ */
+fun validateLabelChange(
+    name: String,
+    existingLabels: Collection<String>,
+    reservedNames: Set<String>,
+    foldersEnabled: Boolean,
+    root: () -> Path,
+    fs: LabelFolderFs,
+    renamingFrom: String? = null,
+): LabelNameError? {
+    val inMemory = validateLabelName(
+        name = name,
+        existingLabels = existingLabels,
+        reservedNames = reservedNames,
+        blockedRootNames = emptySet(),
+        renamingFrom = renamingFrom,
+    )
+    if (inMemory != null || !foldersEnabled) return inMemory
+    val folder = folderNameOrNull(name) ?: return LabelNameError.Invalid
+    // Renaming "Foo" to "Foo " keeps the same directory, which already exists.
+    if (renamingFrom != null && folderNameOrNull(renamingFrom) == folder) return null
+    val blocked = runCatching { folderBlocksLabel(root(), folder, fs) }.getOrDefault(false)
+    return if (blocked) LabelNameError.GalleryCollision(folder) else null
+}
+
 fun validateLabelName(
     name: String,
     existingLabels: Collection<String>,
