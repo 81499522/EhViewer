@@ -41,12 +41,21 @@ fun getV2PreviewKey(url: String) = "$".plus(
 val GalleryInfo.thumbUrl
     get() = keyToUrl(thumbKey!!)
 
-fun keyToUrl(key: String) = if (key.startsWith("https:")) {
+fun keyToUrl(key: String): String = keyToUrl(key, EhUtils.isExHentai)
+
+fun keyToUrl(key: String, exSite: Boolean) = if (key.startsWith("https:")) {
     key
 } else {
     if (key.endsWith("webp")) {
-        if (EhUtils.isExHentai) URL_PREFIX_THUMB_EX else URL_PREFIX_THUMB_E
+        if (exSite) URL_PREFIX_THUMB_EX else URL_PREFIX_THUMB_E
     } else {
-        if (EhUtils.isExHentai) URL_PREFIX_V1_THUMB_EX else URL_PREFIX_THUMB_E
+        if (exSite) URL_PREFIX_V1_THUMB_EX else URL_PREFIX_THUMB_E
     } + key
+}
+
+// s.exhentai.org returns 403 when Referer has an empty path. The slash is required.
+fun thumbReferer(exSite: Boolean = EhUtils.isExHentai): String = if (exSite) {
+    "${EhUrl.REFERER_EX}/"
+} else {
+    "${EhUrl.REFERER_E}/"
 }
