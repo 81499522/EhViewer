@@ -33,9 +33,11 @@ import coil3.asImage
 import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
 import coil3.network.ConnectivityChecker
-import coil3.network.ktor3.KtorNetworkFetcherFactory
+import coil3.network.NetworkFetcher
+import coil3.network.ktor3.asNetworkClient
 import coil3.request.ErrorResult
 import coil3.request.ImageRequest
+import coil3.request.allowPartialImage
 import coil3.request.allowRgb565
 import coil3.request.crossfade
 import coil3.serviceLoaderEnabled
@@ -58,6 +60,9 @@ import com.hippo.ehviewer.coil.HardwareBitmapInterceptor
 import com.hippo.ehviewer.coil.MapExtraInfoInterceptor
 import com.hippo.ehviewer.coil.MergeInterceptor
 import com.hippo.ehviewer.coil.QrCodeInterceptor
+import com.hippo.ehviewer.coil.ThumbCacheHealInterceptor
+import com.hippo.ehviewer.coil.ThumbCacheStrategy
+import com.hippo.ehviewer.coil.ThumbNetworkClient
 import com.hippo.ehviewer.dailycheck.checkDawn
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.DownloadsFilterMode
@@ -193,13 +198,15 @@ class EhApplication : Application(), SingletonImageLoader.Factory {
         components {
             serviceLoaderEnabled(false)
             add(
-                KtorNetworkFetcherFactory(
-                    httpClient = { ktorClient },
+                NetworkFetcher.Factory(
+                    networkClient = { ThumbNetworkClient(ktorClient.asNetworkClient()) },
+                    cacheStrategy = { ThumbCacheStrategy },
                     connectivityChecker = { ConnectivityChecker.ONLINE },
                 ),
             )
             add(MergeInterceptor)
             add(DownloadThumbInterceptor)
+            add(ThumbCacheHealInterceptor)
             add(HardwareBitmapInterceptor)
             add(CropBorderInterceptor)
             add(DetectBorderInterceptor)
@@ -213,6 +220,7 @@ class EhApplication : Application(), SingletonImageLoader.Factory {
             }
         }
         diskCache { thumbCache }
+        allowPartialImage(false)
         crossfade(300)
         val drawable = AppCompatResources.getDrawable(appCtx, R.drawable.image_failed)
         if (drawable != null) error(drawable.asImage(true))
